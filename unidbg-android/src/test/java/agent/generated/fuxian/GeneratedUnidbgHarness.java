@@ -4,10 +4,7 @@ import com.github.unidbg.AndroidEmulator;
 import com.github.unidbg.Emulator;
 import com.github.unidbg.Module;
 import com.github.unidbg.TraceHook;
-import com.github.unidbg.arm.Arm64Svc;
-import com.github.unidbg.arm.ArmSvc;
 import com.github.unidbg.arm.HookStatus;
-import com.github.unidbg.arm.context.RegisterContext;
 import com.github.unidbg.debugger.BreakPointCallback;
 import com.github.unidbg.file.FileResult;
 import com.github.unidbg.file.IOResolver;
@@ -16,7 +13,6 @@ import com.github.unidbg.hook.HookContext;
 import com.github.unidbg.hook.ReplaceCallback;
 import com.github.unidbg.hook.xhook.IxHook;
 import com.github.unidbg.listener.TraceWriteListener;
-import com.github.unidbg.linux.LinuxModule;
 import com.github.unidbg.linux.android.AndroidEmulatorBuilder;
 import com.github.unidbg.linux.android.AndroidResolver;
 import com.github.unidbg.linux.android.XHookImpl;
@@ -31,7 +27,6 @@ import com.github.unidbg.linux.android.dvm.VarArg;
 import com.github.unidbg.linux.file.ByteArrayFileIO;
 import com.github.unidbg.linux.file.SimpleFileIO;
 import com.github.unidbg.memory.Memory;
-import com.github.unidbg.memory.SvcMemory;
 import com.github.unidbg.pointer.UnidbgPointer;
 import com.sun.jna.Pointer;
 import unicorn.Arm64Const;
@@ -43,10 +38,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.UncheckedIOException;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -56,8 +47,8 @@ import java.util.Objects;
 
 public class GeneratedUnidbgHarness extends AbstractJni implements IOResolver<AndroidFileIO> {
 
-    private static final String APK_FILE_PATH = "D:\\unidbg\\unidbg-0.9.8\\unidbg-android\\src\\test\\java\\com\\sdu\\didi\\gsui\\滴滴车主.apk";
-    private static final String SO_FILE_PATH = "D:\\unidbg\\unidbg-0.9.8\\unidbg-android\\src\\test\\java\\com\\sdu\\didi\\gsui\\libdidiwsg.so";
+    private static final String APK_FILE_PATH = "D:\\project\\TraceAIagent_v3\\workspace\\manual-inputs\\fuxian\\滴滴车主.apk";
+    private static final String SO_FILE_PATH = "D:\\project\\TraceAIagent_v3\\workspace\\manual-inputs\\fuxian\\libdidiwsg.so";
     private static final String PROCESS_NAME = "com.sdu.didi.gsui";
     private static final String TRACEAI_RUN_ID = System.getProperty("traceai.run.id", "manual-run");
     private static final String OBSERVATION_EVENTS_PATH = System.getProperty("traceai.observation.events", "");
@@ -79,28 +70,16 @@ public class GeneratedUnidbgHarness extends AbstractJni implements IOResolver<An
         memory.setLibraryResolver(new AndroidResolver(23));
         vm = emulator.createDalvikVM(new File(APK_FILE_PATH));
         vm.setVerbose(false);
-        memory.disableCallInitFunction();
-        dm = vm.loadLibrary(new File(SO_FILE_PATH), false);
+        dm = vm.loadLibrary(new File(SO_FILE_PATH), true);
         module = dm.getModule();
         vm.setJni(this);
         emulator.getSyscallHandler().addIOResolver(this);
-        installInstrumentation();
-        // source-position traceCode 将在 run() 中按调用插入点启动；其它 instrumentation 已在 init_array 前安装。
-        try {
-            traceAiCallPendingInitFunctions(true);
-        } finally {
-            memory.setCallInitFunction(true);
-        }
         dm.callJNI_OnLoad(emulator);
+        installInstrumentation();
     }
 
     public String run() {
-        try {
         DvmObject<?> context = vm.resolveClass("android.content.Context").newObject(null);
-        DvmObject<?> object = vm.resolveClass("com.didi.security.wireless.SecurityLib").newObject(null);
-        StringObject nativeUpdate_str = new StringObject(vm, "0");
-        StringObject nativeUpdate2_str = new StringObject(vm, "01q8gLV04Gl/etNrf+xjq1Uf+HQJ5/R+GodTyQzhxNw0eq5OQDEqgcw93k5GLcEwFJRpRijzUcqbefvO1RiVGFSaHKJGzg9C6tNOLEWvqqHJqnPudf/u7rMZgwFTW+QoxBT7bOkucwe1PPYZF0p908MsBdrOjFRyVUdWkQ5VUojbS&&sYEnzyF4+Zoq2t2fsqp0a3pv7kCDvheCCjivJrWpSNk");
-        StringObject nativeCollect_str = new StringObject(vm, "hd.xiaojukeji.com/d");
         long arg1 = 1744781882714L;
         String arg2 = "18912346543";
         byte[] arg3 = new byte[] {
@@ -114,22 +93,39 @@ public class GeneratedUnidbgHarness extends AbstractJni implements IOResolver<An
                 48, 54, 102, 54, 54, 54, 54, 54, 99, 54, 57, 54, 101, 54, 53, 50,
                 100, 55, 48, 54, 98, 54, 55, 50, 101, 54, 52, 54, 57, 54, 52, 54,
                 57, 50, 101, 54, 51, 54, 101, 50, 53, 51, 50, 51, 48, 54, 53, 55,
-                48, 54, 49, 55, 51, 55, 51, 55, 48, 54, 102, 55, 50, 55, 52, 50,
-                101, 54, 52, 54, 57, 54, 52, 54, 57, 55, 52, 54, 49, 55, 56, 54,
-                57, 50, 101, 54, 51, 54, 102, 54, 100, 50, 101, 54, 51, 54, 101
+                48, 54, 49, 55, 51, 55, 51, 55, 48, 54, 102, 55, 52, 50, 101, 54,
+                52, 54, 57, 54, 52, 54, 57, 55, 52, 54, 49, 55, 56, 54, 57, 50,
+                101, 54, 51, 54, 102, 54, 100, 50, 101, 54, 51, 54, 101
         };
+        StringObject nativeUpdate_str = new StringObject(vm, "0");
+        StringObject nativeUpdate2_str = new StringObject(vm, "01q8gLV04Gl/etNrf+xjq1Uf+HQJ5/R+GodTyQzhxNw0eq5OQDEqgcw93k5GLcEwFJRpRijzUcqbefvO1RiVGFSaHKJGzg9C6tNOLEWvqqHJqnPudf/u7rMZgwFTW+QoxBT7bOkucwe1PPYZF0p908MsBdrOjFRyVUdWkQ5VUojbS&&sYEnzyF4+Zoq2t2fsqp0a3pv7kCDvheCCjivJrWpSNk");
+        StringObject nativeCollect_str = new StringObject(vm, "hd.xiaojukeji.com/d");
+        DvmObject<?> securityLib = vm.resolveClass("com.didi.security.wireless.SecurityLib").newObject(null);
 
-        object.callJniMethodObject(emulator, "nativeInit(Landroid/content/Context;)I", context);
-        object.callJniMethodObject(emulator, "nativeUpdate(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", nativeUpdate_str, null, null, null);
-        object.callJniMethodObject(emulator, "nativeUpdate2(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", null, null, null, nativeUpdate2_str);
-        object.callJniMethodObject(emulator, "nativeCollect(Ljava/lang/String;)Ljava/lang/String;", nativeCollect_str);
+        securityLib.callJniMethodObject(emulator, "nativeInit(Landroid/content/Context;)I", context);
+        securityLib.callJniMethodObject(emulator, "nativeUpdate(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", nativeUpdate_str, null, null, null);
+        securityLib.callJniMethodObject(emulator, "nativeUpdate2(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", null, null, null, nativeUpdate2_str);
+        securityLib.callJniMethodObject(emulator, "nativeCollect(Ljava/lang/String;)Ljava/lang/String;", nativeCollect_str);
 
-        DvmObject<?> object1 = object.callJniMethodObject(emulator, "nativeSig(Landroid/content/Context;JLjava/lang/String;[B)Ljava/lang/String;", context, arg1, arg2, arg3);
-        return traceAiStringifyResult(object1 == null ? null : object1.getValue());
+        startTraceHooks();
+        try {
+            DvmObject<?> nativeSigResult = securityLib.callJniMethodObject(emulator, "nativeSig(Landroid/content/Context;JLjava/lang/String;[B)Ljava/lang/String;", context, arg1, arg2, arg3);
+            return traceAiStringifyResult(nativeSigResult.getValue().toString());
         } finally {
             stopTraceHooks();
         }
     }
+
+@Override
+public boolean callStaticBooleanMethod(BaseVM vm, DvmClass dvmClass, String signature, VarArg varArg) {
+    if (signature.equals("com/didi/security/wireless/SecurityLib->ApolloGetToggle(Landroid/content/Context;Ljava/lang/String;Z)Z")) {
+        return false;
+    }
+    if (signature.equals("com/didi/security/wireless/StatUtils->isNetworkAvailable(Landroid/content/Context;)Z")) {
+        return true;
+    }
+    return super.callStaticBooleanMethod(vm, dvmClass, signature, varArg);
+}
 
 @Override
 public DvmObject<?> callObjectMethod(BaseVM vm, DvmObject<?> dvmObject, String signature, VarArg varArg) {
@@ -175,17 +171,6 @@ public DvmObject<?> callStaticObjectMethod(BaseVM vm, DvmClass dvmClass, String 
 }
 
 @Override
-public boolean callStaticBooleanMethod(BaseVM vm, DvmClass dvmClass, String signature, VarArg varArg) {
-    if (signature.equals("com/didi/security/wireless/SecurityLib->ApolloGetToggle(Landroid/content/Context;Ljava/lang/String;Z)Z")) {
-        return false;
-    }
-    if (signature.equals("com/didi/security/wireless/StatUtils->isNetworkAvailable(Landroid/content/Context;)Z")) {
-        return true;
-    }
-    return super.callStaticBooleanMethod(vm, dvmClass, signature, varArg);
-}
-
-@Override
 public int callStaticIntMethod(BaseVM vm, DvmClass dvmClass, String signature, VarArg varArg) {
     if (signature.equals("com/didi/security/wireless/SecurityLib->getUserMode()I")) {
         return 0;
@@ -196,17 +181,18 @@ public int callStaticIntMethod(BaseVM vm, DvmClass dvmClass, String signature, V
 @Override
 public FileResult<AndroidFileIO> resolve(Emulator<AndroidFileIO> emulator, String pathname, int oflags) {
     if (pathname.equals("/data/app/com.sdu.didi.gsui-mGlj-PzyfIpeLiDCnY-Qcw==/base.apk")) {
-        File file = new File("D:\\unidbg\\unidbg-0.9.8\\unidbg-android\\src\\test\\java\\com\\sdu\\didi\\gsui\\滴滴车主.apk");
+        File file = new File("D:\\project\\TraceAIagent_v3\\workspace\\manual-inputs\\fuxian\\滴滴车主.apk");
         return FileResult.<AndroidFileIO>success(new SimpleFileIO(oflags, file, pathname));
     }
     return null;
 }
 
     private void installInstrumentation() {
-        traceHooks.add(emulator.traceWrite(0x122b1cf9L, (0x122b1cf9L + 32L)));
-        traceHooks.add(emulator.traceWrite(0x122b3ba8L, (0x122b3ba8L + 8L)));
-            traceAiStartRangeWriteProbe("rw_src_dd04", 0x122b1cf9L, (0x122b1cf9L + 32L), traceAiRangeJson(0x122b1cf9L, (0x122b1cf9L + 32L), "fixed"));
-            traceAiStartRangeWriteProbe("rw_slot_dd04_ptr", 0x122b3ba8L, (0x122b3ba8L + 8L), traceAiRangeJson(0x122b3ba8L, (0x122b3ba8L + 8L), "fixed"));
+        traceAiInstallCallsiteProbe("analysis-20260616-015135-926745-analysis-probe-base-loop-enter", 0x122087a0L, true, 0x122087a4L, true, new RegisterSpec[] {new RegisterSpec("x0", Arm64Const.UC_ARM64_REG_X0), new RegisterSpec("x1", Arm64Const.UC_ARM64_REG_X1), new RegisterSpec("x2", Arm64Const.UC_ARM64_REG_X2), new RegisterSpec("x3", Arm64Const.UC_ARM64_REG_X3), new RegisterSpec("x4", Arm64Const.UC_ARM64_REG_X4), new RegisterSpec("x5", Arm64Const.UC_ARM64_REG_X5), new RegisterSpec("x6", Arm64Const.UC_ARM64_REG_X6), new RegisterSpec("x7", Arm64Const.UC_ARM64_REG_X7), new RegisterSpec("lr", Arm64Const.UC_ARM64_REG_LR), new RegisterSpec("sp", Arm64Const.UC_ARM64_REG_SP), new RegisterSpec("pc", Arm64Const.UC_ARM64_REG_PC)}, new RegisterMemoryProbeSpec[] {new RegisterMemoryProbeSpec("analysis-20260616-015135-926745-analysis-read-base-x0", "analysis-20260616-015135-926745-analysis-probe-base-loop-enter", "enter", Arm64Const.UC_ARM64_REG_X0, "x0", 256, 0, "", 256), new RegisterMemoryProbeSpec("analysis-20260616-015135-926745-analysis-read-base-x1", "analysis-20260616-015135-926745-analysis-probe-base-loop-enter", "enter", Arm64Const.UC_ARM64_REG_X1, "x1", 256, 0, "", 256), new RegisterMemoryProbeSpec("analysis-20260616-015135-926745-analysis-read-base-x2", "analysis-20260616-015135-926745-analysis-probe-base-loop-enter", "enter", Arm64Const.UC_ARM64_REG_X2, "x2", 256, 0, "", 256), new RegisterMemoryProbeSpec("analysis-20260616-015135-926745-analysis-read-base-x3", "analysis-20260616-015135-926745-analysis-probe-base-loop-enter", "enter", Arm64Const.UC_ARM64_REG_X3, "x3", 256, 0, "", 256), new RegisterMemoryProbeSpec("analysis-20260616-015135-926745-analysis-read-base-table-x4", "analysis-20260616-015135-926745-analysis-probe-base-loop-enter", "enter", Arm64Const.UC_ARM64_REG_X4, "x4", 64, 0, "", 64), new RegisterMemoryProbeSpec("analysis-20260616-015135-926745-analysis-read-base-table-x5", "analysis-20260616-015135-926745-analysis-probe-base-loop-enter", "enter", Arm64Const.UC_ARM64_REG_X5, "x5", 64, 0, "", 64)}, new RegisterMemoryProbeSpec[] {});
+        IxHook xHook = XHookImpl.getInstance(emulator);
+        traceAiRegisterFunctionHook(xHook, "analysis-20260616-015135-926745-analysis-hook-strncpy-body-copy", "libc.so", "strncpy", new HookArgSpec[] {new HookArgSpec(0, "dest", "pointer", "pointer", -1, -1, 4096), new HookArgSpec(1, "src", "pointer", "bytes", 2, -1, 512), new HookArgSpec(2, "size", "size_t", "value", -1, -1, 4096)});
+        traceAiRegisterFunctionHook(xHook, "analysis-20260616-015135-926745-analysis-hook-strdup-body-source", "libc.so", "strdup", new HookArgSpec[] {new HookArgSpec(0, "src", "pointer", "bytes", -1, -1, 512)});
+        xHook.refresh();
     }
 
     private void emitObservation(String eventType, String instrumentationId, String payloadJson) {
@@ -217,42 +203,9 @@ public FileResult<AndroidFileIO> resolve(Emulator<AndroidFileIO> emulator, Strin
         observationEvents.close();
     }
 
-    private void traceAiCallPendingInitFunctions(boolean forceTargetInit) throws IOException {
-        List<Module> pendingModules = new ArrayList<Module>(memory.getLoadedModules());
-        for (Module pendingModule : pendingModules) {
-            if (!(pendingModule instanceof LinuxModule)) {
-                continue;
-            }
-            boolean mustCallInit = pendingModule == module ? forceTargetInit : pendingModule.isForceCallInit();
-            traceAiCallInitFunction((LinuxModule) pendingModule, mustCallInit);
-        }
-    }
-
-    private void traceAiCallInitFunction(LinuxModule pendingModule, boolean mustCallInit) throws IOException {
-        try {
-            Method method = LinuxModule.class.getDeclaredMethod("callInitFunction", Emulator.class, boolean.class);
-            method.setAccessible(true);
-            method.invoke(pendingModule, emulator, mustCallInit);
-            pendingModule.initFunctionList.clear();
-        } catch (InvocationTargetException e) {
-            Throwable cause = e.getCause();
-            if (cause instanceof IOException) {
-                throw (IOException) cause;
-            }
-            if (cause instanceof RuntimeException) {
-                throw (RuntimeException) cause;
-            }
-            throw new IOException("手动执行 init_array 失败: " + pendingModule.name, cause);
-        } catch (ReflectiveOperationException e) {
-            throw new IOException("无法访问 init_array 调用入口: " + pendingModule.name, e);
-        }
-    }
-
     private static final class ObservationEventWriter implements AutoCloseable {
         private final BufferedWriter writer;
         private final String runId;
-        private boolean firstEvent = true;
-        private boolean closed = false;
         private long seq;
         private final Map<String, Long> hitIndexes = new HashMap<String, Long>();
 
@@ -268,7 +221,6 @@ public FileResult<AndroidFileIO> resolve(Emulator<AndroidFileIO> emulator, Strin
                 parent.mkdirs();
             }
             this.writer = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(file, false), StandardCharsets.UTF_8));
-            writer.write("{\"schemaVersion\":\"traceai-observation-events/v1\",\"events\":[");
         }
 
         private synchronized void emit(String eventType, String instrumentationId, String payloadJson) {
@@ -276,10 +228,6 @@ public FileResult<AndroidFileIO> resolve(Emulator<AndroidFileIO> emulator, Strin
                 return;
             }
             try {
-                if (!firstEvent) {
-                    writer.write(",");
-                }
-                firstEvent = false;
                 long currentSeq = ++seq;
                 writer.write("{\"schemaVersion\":\"traceai-observation-event/v1\"");
                 writer.write(",\"runId\":");
@@ -301,21 +249,11 @@ public FileResult<AndroidFileIO> resolve(Emulator<AndroidFileIO> emulator, Strin
                     writer.write(payloadJson);
                 }
                 writer.write("}");
+                writer.newLine();
                 writer.flush();
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
-        }
-
-        @Override
-        public synchronized void close() throws IOException {
-            if (writer == null || closed) {
-                return;
-            }
-            writer.write("]}");
-            writer.newLine();
-            writer.close();
-            closed = true;
         }
 
         private synchronized long nextHitIndex(String instrumentationId) {
@@ -359,10 +297,20 @@ public FileResult<AndroidFileIO> resolve(Emulator<AndroidFileIO> emulator, Strin
             return builder.toString();
         }
 
+        @Override
+        public void close() throws IOException {
+            if (writer != null) {
+                writer.close();
+            }
+        }
     }
 
 private void startTraceHooks() {
-    // 当前 IR 未启用 trace hook。
+    stopTraceHooks();
+    traceAiStartRangeWriteProbe("analysis-20260616-015135-926745-analysis-range-body-writer", 0x12ac2005L, (0x12ac2005L + 199L), traceAiRangeJson(0x12ac2005L, (0x12ac2005L + 199L), "fixed"));
+    traceAiStartRangeWriteProbe("analysis-20260616-015135-926745-analysis-range-final-buffer", 0x12ac2000L, (0x12ac2000L + 256L), traceAiRangeJson(0x12ac2000L, (0x12ac2000L + 256L), "fixed"));
+    traceAiStartRangeWriteProbe("analysis-20260616-015135-926745-analysis-act-range-body-writer-range-writer", 0x12ac2005L, (0x12ac2005L + 199L), traceAiRangeJson(0x12ac2005L, (0x12ac2005L + 199L), "fixed"));
+    traceAiStartRangeWriteProbe("act-range-body-writer-range-writer", 0x12ac2005L, (0x12ac2005L + 199L), traceAiRangeJson(0x12ac2005L, (0x12ac2005L + 199L), "fixed"));
 }
 
 private void stopTraceHooks() {
@@ -602,107 +550,6 @@ private String traceAiRangeJson(long begin, long end, String source) {
 
 private String traceAiCoveredRangeJson(long begin, long end, int size) {
     return "{\"address\":" + traceAiJson(traceAiHex(begin)) + ",\"start\":" + traceAiJson(traceAiHex(begin)) + ",\"end\":" + traceAiJson(traceAiHex(end)) + ",\"size\":" + size + "}";
-}
-
-private void traceAiRegisterJniFunctionTableHook(final String instrumentationId, final String symbol) {
-    try {
-        int tableOffset = traceAiJniFunctionTableOffset(symbol);
-        Pointer env = vm.getJNIEnv();
-        if (env == null || traceAiPointerAddress(env) == 0L) {
-            throw new IllegalStateException("JNIEnv 指针为空");
-        }
-        Pointer functionTable = env.getPointer(0);
-        if (functionTable == null || traceAiPointerAddress(functionTable) == 0L) {
-            throw new IllegalStateException("JNIEnv 函数表为空");
-        }
-        final Pointer previousEntry = functionTable.getPointer(tableOffset);
-        final Pointer replacementEntry = traceAiCreateJniStringSvc(instrumentationId, symbol, tableOffset, previousEntry);
-        functionTable.setPointer(tableOffset, replacementEntry);
-    } catch (Throwable t) {
-        traceAiEmitJniHookError(instrumentationId, symbol, t);
-    }
-}
-
-private int traceAiJniFunctionTableOffset(String symbol) {
-    if ("NewString".equals(symbol)) {
-        return emulator.is64Bit() ? 0x518 : 0x28c;
-    }
-    if ("NewStringUTF".equals(symbol)) {
-        return emulator.is64Bit() ? 0x538 : 0x29c;
-    }
-    throw new IllegalArgumentException("不支持的 JNIEnv 函数：" + symbol);
-}
-
-private Pointer traceAiCreateJniStringSvc(final String instrumentationId, final String symbol, final int tableOffset, final Pointer previousEntry) {
-    SvcMemory svcMemory = emulator.getSvcMemory();
-    if (emulator.is64Bit()) {
-        return svcMemory.registerSvc(new Arm64Svc("traceAiJniStringHook") {
-            @Override
-            public long handle(Emulator<?> emulator) {
-                return traceAiHandleJniStringHook(emulator, instrumentationId, symbol, tableOffset, previousEntry);
-            }
-        });
-    }
-    return svcMemory.registerSvc(new ArmSvc("traceAiJniStringHook") {
-        @Override
-        public long handle(Emulator<?> emulator) {
-            return traceAiHandleJniStringHook(emulator, instrumentationId, symbol, tableOffset, previousEntry);
-        }
-    });
-}
-
-private long traceAiHandleJniStringHook(Emulator<?> emulator, String instrumentationId, String symbol, int tableOffset, Pointer previousEntry) {
-    RegisterContext context = emulator.getContext();
-    try {
-        String value;
-        if ("NewString".equals(symbol)) {
-            Pointer unicodeChars = context.getPointerArg(1);
-            int len = context.getIntArg(2);
-            if (unicodeChars == null) {
-                if (len == 0) {
-                    return VM.JNI_NULL;
-                }
-                throw new IllegalStateException("NewString unicodeChars 为空");
-            }
-            ByteBuffer buffer = ByteBuffer.wrap(unicodeChars.getByteArray(0, len * 2));
-            buffer.order(ByteOrder.LITTLE_ENDIAN);
-            StringBuilder builder = new StringBuilder(len);
-            for (int i = 0; i < len; i++) {
-                builder.append(buffer.getChar());
-            }
-            value = builder.toString();
-        } else if ("NewStringUTF".equals(symbol)) {
-            Pointer bytes = context.getPointerArg(1);
-            if (bytes == null) {
-                return VM.JNI_NULL;
-            }
-            value = bytes.getString(0);
-        } else {
-            throw new IllegalArgumentException("不支持的 JNIEnv 函数：" + symbol);
-        }
-        return traceAiEmitJniStringAndAddLocalObject(instrumentationId, symbol, tableOffset, previousEntry, value);
-    } catch (Throwable t) {
-        traceAiEmitJniHookError(instrumentationId, symbol, t);
-        return VM.JNI_NULL;
-    }
-}
-
-private long traceAiEmitJniStringAndAddLocalObject(String instrumentationId, String symbol, int tableOffset, Pointer previousEntry, String value) {
-    long lrAddress = traceAiPointerAddress(emulator.getContext().getLRPointer());
-    String enterHook = traceAiHookJson("jniFunctionTable", "JNIEnv", symbol, "enter");
-    String target = traceAiTargetJson(lrAddress);
-    String args = "[{\"index\":0,\"name\":\"value\",\"type\":\"string\",\"value\":" + traceAiJson(value) + "}]";
-    String jniFunction = "{\"tableOffset\":" + traceAiJson(traceAiHex(tableOffset)) + ",\"entryAddress\":" + traceAiJson(traceAiHex(traceAiPointerAddress(previousEntry))) + ",\"decodedString\":" + traceAiJson(value) + "}";
-    emitObservation("hook.enter", instrumentationId, "\"hook\":" + enterHook + ",\"target\":" + target + ",\"args\":" + args + ",\"jniFunction\":" + jniFunction);
-    int localRef = vm.addLocalObject(new StringObject(vm, value));
-    String leaveHook = traceAiHookJson("jniFunctionTable", "JNIEnv", symbol, "leave");
-    emitObservation("hook.leave", instrumentationId, "\"hook\":" + leaveHook + ",\"returnValue\":{\"type\":\"jobject\",\"value\":" + traceAiJson(traceAiHex(localRef)) + "}");
-    return localRef;
-}
-
-private void traceAiEmitJniHookError(String instrumentationId, String symbol, Throwable t) {
-    String hook = traceAiHookJson("jniFunctionTable", "JNIEnv", symbol, "enter");
-    emitObservation("hook.error", instrumentationId, "\"hook\":" + hook + ",\"error\":{\"type\":" + traceAiJson(t.getClass().getName()) + ",\"message\":" + traceAiJson(String.valueOf(t.getMessage())) + "}");
 }
 
 private void traceAiRegisterFunctionHook(IxHook xHook, final String instrumentationId, final String library, final String symbol, final HookArgSpec[] argSpecs) {
