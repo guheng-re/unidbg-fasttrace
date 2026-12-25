@@ -1,6 +1,7 @@
 package com.github.unidbg.linux.android;
 
 import com.github.unidbg.AndroidEmulator;
+import com.github.unidbg.Emulator;
 import com.github.unidbg.arm.backend.Unicorn2Factory;
 import com.github.unidbg.linux.thread.MarshmallowThread;
 import com.github.unidbg.memory.MemoryBlock;
@@ -30,7 +31,12 @@ public class PhdrEnumerationTest {
     private static AndroidEmulator create(boolean wide) {
         AndroidEmulatorBuilder builder = wide ? AndroidEmulatorBuilder.for64Bit() : AndroidEmulatorBuilder.for32Bit();
         AndroidEmulator e = builder.addBackendFactory(new Unicorn2Factory(true)).build();
-        e.getMemory().setLibraryResolver(new AndroidResolver(23));
+        e.getMemory().setLibraryResolver(new AndroidResolver(23) {
+            @Override
+            public void onSetToLoader(Emulator<?> emulator) {
+                ((AndroidEmulator) emulator).getSyscallHandler().addIOResolver(this);
+            }
+        });
         return e;
     }
 
