@@ -79,6 +79,12 @@ public class ARM64SyscallHandler extends AndroidSyscallHandler {
         }
         if (intno == ARMEmulator.EXCP_UDEF) {
             createBreaker(emulator).debug("Undefined instruction (EXCP_UDEF) at " + pc);
+            // 记录非法指令证据并停引擎；执行退出后由 AbstractEmulator 转为 SIGILL 来宾信号。
+            if (supportsNativeFaults()) {
+                emulator.noteNativeFault(com.github.unidbg.arm.backend.NativeFault.illegalInstruction(true,
+                        backend.reg_read(Arm64Const.UC_ARM64_REG_PC).longValue()));
+            }
+            backend.emu_stop();
             return;
         }
 
@@ -120,8 +126,8 @@ public class ARM64SyscallHandler extends AndroidSyscallHandler {
                 Svc svc = svcMemory.getSvc(swi);
                 if (svc != null) {
                     log.debug("swi={}, svc={}", swi, svc);
+                    // 后回调只由跳板显式发出的 POST_CALLBACK svc 触发；主 svc 之后不得立即回收回调资源。
                     backend.reg_write(Arm64Const.UC_ARM64_REG_X0, svc.handle(emulator));
-                    svc.handlePostCallback(emulator);
                     return;
                 }
                 backend.emu_stop();
@@ -194,6 +200,9 @@ public class ARM64SyscallHandler extends AndroidSyscallHandler {
                     return;
                 case 63:
                     backend.reg_write(Arm64Const.UC_ARM64_REG_X0, read(backend, emulator));
+                    return;
+                case 23: // dup
+                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, dup(emulator));
                     return;
                 case 24:
                     backend.reg_write(Arm64Const.UC_ARM64_REG_X0, dup3(emulator));
@@ -400,6 +409,9 @@ public class ARM64SyscallHandler extends AndroidSyscallHandler {
                     return;
                 case 121:
                     backend.reg_write(Arm64Const.UC_ARM64_REG_X0, sched_getparam(emulator));
+                    return;
+                case 130:
+                    backend.reg_write(Arm64Const.UC_ARM64_REG_X0, tkill(emulator));
                     return;
                 case 131:
                     backend.reg_write(Arm64Const.UC_ARM64_REG_X0, tgkill(emulator));
@@ -1246,7 +1258,8 @@ public class ARM64SyscallHandler extends AndroidSyscallHandler {
         if (LoggerFactory.getLogger(AbstractEmulator.class).isDebugEnabled()) {
             createBreaker(emulator).debug("exit_group status=" + status);
         }
-        emulator.getBackend().emu_stop();
+        // 整个进程退出：状态码入进程状态，调度边界统一清理并报告。
+        exitGroup(emulator);
     }
 
     private long process_vm_readv(Emulator<?> emulator) {
@@ -1835,6 +1848,21 @@ public class ARM64SyscallHandler extends AndroidSyscallHandler {
         Pointer buffer = UnidbgPointer.register(emulator, Arm64Const.UC_ARM64_REG_X1);
         int count = backend.reg_read(Arm64Const.UC_ARM64_REG_X2).intValue();
         return read(emulator, fd, buffer, count);
+    }
+
+    private int dup(Emulator<?> emulator) {
+        int oldfd = emulator.getContext().getIntArg(0);
+        FileIO old = fdMap.get(oldfd);
+        if (old == null) {
+            emulator.getMemory().setErrno(UnixEmulator.EBADF);
+            return -1;
+        }
+        int newfd = 0;
+        while (fdMap.containsKey(newfd)) {
+            newfd++;
+        }
+        fdMap.put(newfd, (AndroidFileIO) old.dup2());
+        return newfd;
     }
 
     private int dup3(Emulator<?> emulator) {

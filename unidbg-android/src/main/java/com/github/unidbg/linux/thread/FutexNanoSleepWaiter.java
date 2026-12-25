@@ -9,31 +9,34 @@ import unicorn.ArmConst;
 
 public class FutexNanoSleepWaiter extends FutexWaiter {
 
-    private final long waitMillis;
-    private final long startWaitTimeInMillis;
+    private final WaitDeadline deadline;
 
     public FutexNanoSleepWaiter(Pointer uaddr, int val, TimeSpec timeSpec) {
+        this(null, uaddr, val, timeSpec);
+    }
+
+    public FutexNanoSleepWaiter(Emulator<?> emulator, Pointer uaddr, int val, TimeSpec timeSpec) {
         super(uaddr, val);
-
-        this.waitMillis = timeSpec.toMillis();
-        this.startWaitTimeInMillis = System.currentTimeMillis();
-
-        if (this.waitMillis <= 0) {
-            throw new IllegalStateException();
-        }
+        deadline = new WaitDeadline(emulator, WaitDeadline.durationNanos(timeSpec.getTvSec(), timeSpec.getTvNsec()));
     }
 
     @Override
     public boolean canDispatch() {
-        boolean ret = super.canDispatch();
-        if (ret) {
-            return true;
-        }
-        if (System.currentTimeMillis() - startWaitTimeInMillis >= waitMillis) {
-            return true;
-        }
-        Thread.yield();
-        return false;
+        return super.canDispatch() || hasExpired();
+    }
+
+    public long getRemainingNanos() {
+        return deadline.remainingNanos();
+    }
+
+    @Override
+    protected boolean hasExpired() {
+        return deadline.expired();
+    }
+
+    @Override
+    public long idleWaitNanos() {
+        return deadline.idleWaitNanos();
     }
 
     @Override

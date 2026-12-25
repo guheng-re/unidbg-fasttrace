@@ -92,6 +92,12 @@ public class ARM32SyscallHandler extends AndroidSyscallHandler {
         }
         if (intno == ARMEmulator.EXCP_UDEF) {
             createBreaker(emulator).debug("Undefined instruction (EXCP_UDEF) at " + pc);
+            // 记录非法指令证据并停引擎；执行退出后由 AbstractEmulator 转为 SIGILL 来宾信号。
+            if (supportsNativeFaults()) {
+                emulator.noteNativeFault(com.github.unidbg.arm.backend.NativeFault.illegalInstruction(false,
+                        backend.reg_read(ArmConst.UC_ARM_REG_PC).longValue()));
+            }
+            backend.emu_stop();
             return;
         }
 
@@ -622,16 +628,6 @@ public class ARM32SyscallHandler extends AndroidSyscallHandler {
         } else {
             return pthread_clone(emulator);
         }
-    }
-
-    private int tkill(Emulator<AndroidFileIO> emulator) {
-        RegisterContext context = emulator.getContext();
-        int tid = context.getIntArg(0);
-        int sig = context.getIntArg(1);
-        if (log.isDebugEnabled()) {
-            log.debug("tkill tid={}, sig={}", tid, sig);
-        }
-        return 0;
     }
 
     private int setpgid(Emulator<AndroidFileIO> emulator) {
@@ -1700,7 +1696,8 @@ public class ARM32SyscallHandler extends AndroidSyscallHandler {
         if (LoggerFactory.getLogger(AbstractEmulator.class).isDebugEnabled()) {
             createBreaker(emulator).debug("exit_group status=" + status);
         }
-        emulator.getBackend().emu_stop();
+        // 整个进程退出：状态码入进程状态，调度边界统一清理并报告。
+        exitGroup(emulator);
     }
 
     private int munmap(Backend backend, Emulator<?> emulator) {

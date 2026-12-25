@@ -11,6 +11,11 @@ public abstract class AbstractSignalTask extends BaseTask implements com.github.
     }
 
     @Override
+    public final int getSignalNumber() {
+        return signum;
+    }
+
+    @Override
     protected final String getStatus() {
         return "Signal: " + signum;
     }

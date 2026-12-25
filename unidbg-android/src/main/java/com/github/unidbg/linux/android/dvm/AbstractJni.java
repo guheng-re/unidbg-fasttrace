@@ -1,6 +1,7 @@
 package com.github.unidbg.linux.android.dvm;
 
 import com.github.unidbg.env.TraceEnvironmentConfig;
+import com.github.unidbg.linux.AndroidSyscallHandler;
 import com.github.unidbg.trace.EnvAccessProbe;
 import com.github.unidbg.trace.TraceEnvironmentEventSink;
 import com.github.unidbg.linux.android.dvm.api.ApplicationInfo;
@@ -620,11 +621,9 @@ public abstract class AbstractJni implements Jni {
         switch (signature) {
             case "android/os/Process->myPid()I":
                 return vm.getEmulator().getPid();
-            case "android/os/Process->myTid()I": {
-                TraceEnvironmentConfig config = TraceEnvironmentConfig.get(vm.getEmulator());
-                int pid = vm.getEmulator().getPid();
-                return Integer.valueOf(config == null ? pid : config.getTid(pid));
-            }
+            case "android/os/Process->myTid()I":
+                // 工作线程与异步回调各用所属任务编号；主线程用配置线程号。
+                return AndroidSyscallHandler.currentTid(vm.getEmulator(), vm.getEmulator().getPid());
             case "android/os/Process->myUid()I": {
                 TraceEnvironmentConfig config = TraceEnvironmentConfig.get(vm.getEmulator());
                 return Integer.valueOf(config == null ? 0 : config.getUid(0));

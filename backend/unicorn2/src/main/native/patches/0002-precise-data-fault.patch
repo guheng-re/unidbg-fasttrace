@@ -1,0 +1,52 @@
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+index 04c892a..dbd8f61 100644
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -1461,6 +1461,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+             } else {
+                 // data reading
+                 error_code = UC_ERR_READ_UNMAPPED;
++                cpu_restore_state(uc->cpu, retaddr, false);
+                 HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ_UNMAPPED) {
+                     if (hook->to_delete)
+                         continue;
+@@ -1520,6 +1521,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+         // callback on non-readable memory
+         if (mr != NULL && !(mr->perms & UC_PROT_READ)) {  //non-readable
+             handled = false;
++            cpu_restore_state(uc->cpu, retaddr, false);
+             HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ_PROT) {
+                 if (hook->to_delete)
+                     continue;
+@@ -2015,6 +2017,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+     // Unicorn: callback on invalid memory
+     if (mr == NULL) {
+         handled = false;
++        cpu_restore_state(uc->cpu, retaddr, false);
+         HOOK_FOREACH(uc, hook, UC_HOOK_MEM_WRITE_UNMAPPED) {
+             if (hook->to_delete)
+                 continue;
+@@ -2034,6 +2037,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+             uc->invalid_error = UC_ERR_WRITE_UNMAPPED;
+             // printf("***** Invalid memory write at " TARGET_FMT_lx "\n", addr);
+             cpu_exit(uc->cpu);
++            cpu_loop_exit(uc->cpu);
+             return;
+         } else {
+             uc->invalid_error = UC_ERR_OK;
+@@ -2050,6 +2054,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+     if (mr != NULL && !(mr->perms & UC_PROT_WRITE)) {  //non-writable
+         // printf("not writable memory???\n");
+         handled = false;
++        cpu_restore_state(uc->cpu, retaddr, false);
+         HOOK_FOREACH(uc, hook, UC_HOOK_MEM_WRITE_PROT) {
+             if (hook->to_delete)
+                 continue;
+@@ -2070,6 +2075,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+             uc->invalid_error = UC_ERR_WRITE_PROT;
+             // printf("***** Invalid memory write (ro) at " TARGET_FMT_lx "\n", addr);
+             cpu_exit(uc->cpu);
++            cpu_loop_exit(uc->cpu);
+             return;
+         }
+     }

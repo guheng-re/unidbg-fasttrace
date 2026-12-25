@@ -279,12 +279,14 @@ public class DvmClass extends DvmObject<Class<?>> {
         }
     }
     
+    /** 登记一次静态本地回调，返回任务编号；在下一轮线程调度执行，不重入当前模拟。 */
+    public final int postStaticJniMethod(Emulator<?> emulator, String method, Object... args) {
+        return JniCallbackTask.post(emulator, this, this, method, args);
+    }
+
     public void callStaticJniMethod(Emulator<?> emulator, String method, Object...args) {
-        try {
-            callJniMethod(emulator, vm, this, this, method, args);
-        } finally {
-            vm.deleteLocalRefs();
-        }
+        callSynchronously(emulator, vm, this, this, method, args);
+        vm.deleteLocalRefs();
     }
 
     @SuppressWarnings("unused")
@@ -294,16 +296,18 @@ public class DvmClass extends DvmObject<Class<?>> {
 
     @SuppressWarnings("unused")
     public int callStaticJniMethodInt(Emulator<?> emulator, String method, Object...args) {
+        Number number = callSynchronously(emulator, vm, this, this, method, args);
         try {
-            return callJniMethod(emulator, vm, this, this, method, args).intValue();
+            return number.intValue();
         } finally {
             vm.deleteLocalRefs();
         }
     }
 
     public float callStaticJniMethodFloat(Emulator<?> emulator, String method, Object...args) {
+        Number number = callSynchronously(emulator, vm, this, this, method, args);
         try {
-            return callJniMethod(emulator, vm, this, this, method, args).floatValue();
+            return number.floatValue();
         } finally {
             vm.deleteLocalRefs();
         }
@@ -311,8 +315,9 @@ public class DvmClass extends DvmObject<Class<?>> {
 
     @SuppressWarnings("unused")
     public long callStaticJniMethodLong(Emulator<?> emulator, String method, Object...args) {
+        Number number = callSynchronously(emulator, vm, this, this, method, args);
         try {
-            return callJniMethod(emulator, vm, this, this, method, args).longValue();
+            return number.longValue();
         } finally {
             vm.deleteLocalRefs();
         }
@@ -320,12 +325,28 @@ public class DvmClass extends DvmObject<Class<?>> {
 
     @SuppressWarnings("unused")
     public <T extends DvmObject<?>> T callStaticJniMethodObject(Emulator<?> emulator, String method, Object...args) {
+        // 对象返回入口：挂起时不登记自动清理，读取交给 resumeStaticJniCallObject。
+        Number number = callSynchronously(emulator, vm, this, this, false, method, args);
         try {
-            Number number = callJniMethod(emulator, vm, this, this, method, args);
             return vm.getObject(number.intValue());
         } finally {
             vm.deleteLocalRefs();
         }
+    }
+
+    /** 恢复挂起的静态同步 JNI 调用并返回原始 Number 结果；仍在挂起时返回 null，可再次恢复。 */
+    public Number resumeStaticJniCall(Emulator<?> emulator) {
+        if (emulator.isRunning()) {
+            throw new IllegalStateException("模拟执行中不能重入 resume；请在宿主线程的调度边界调用");
+        }
+        return emulator.getThreadDispatcher().resume();
+    }
+
+    /** 恢复挂起的对象返回静态同步调用：正常完成时先把对象取出，再在 finally 中清理局部引用；
+     * 仍在挂起时返回 null，唤醒等待者可再次调用。对象读取始终先于清理。
+     * 恢复前校验模拟器归属与挂起状态，防止推进错误的实例或清理错误的帧。 */
+    public <T extends DvmObject<?>> T resumeStaticJniCallObject(Emulator<?> emulator) {
+        return resumeObjectCall(emulator, "resumeStaticJniCallObject");
     }
 
     final boolean isInstance(DvmClass dvmClass) {

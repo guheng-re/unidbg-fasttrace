@@ -1,16 +1,40 @@
 package com.github.unidbg.linux.thread;
 
 import com.github.unidbg.AbstractEmulator;
+import com.github.unidbg.AndroidEmulator;
 import com.github.unidbg.Emulator;
 import com.github.unidbg.Module;
 import com.github.unidbg.Symbol;
 import com.github.unidbg.arm.backend.Backend;
+import com.github.unidbg.linux.android.dvm.BaseVM;
+import com.github.unidbg.linux.android.dvm.JniThreadTask;
+import com.github.unidbg.linux.android.dvm.VM;
 import com.github.unidbg.pointer.UnidbgPointer;
 import com.github.unidbg.thread.ThreadTask;
 import com.sun.jna.Pointer;
 import unicorn.ArmConst;
 
-public class KitKatThread extends ThreadTask {
+public class KitKatThread extends ThreadTask implements JniThreadTask {
+
+    /** 本线程独占的局部引用帧：工作线程内的 JNI 局部引用与待定异常不和主线程 callerFrame 混用。 */
+    final BaseVM.LocalFrame frame = new BaseVM.LocalFrame();
+
+    @Override
+    public BaseVM.LocalFrame jniFrame() {
+        return frame;
+    }
+
+    @Override
+    public void destroy(Emulator<?> emulator) {
+        // 线程结束清理：释放该线程帧持有的局部引用和异常，与异步回调任务的清理方式一致。
+        if (emulator instanceof AndroidEmulator) {
+            VM vm = ((AndroidEmulator) emulator).getDalvikVM();
+            if (vm instanceof BaseVM) {
+                ((BaseVM) vm).deleteLocalRefs(frame);
+            }
+        }
+        super.destroy(emulator);
+    }
 
     private final UnidbgPointer child_stack;
     private final UnidbgPointer fn;

@@ -116,9 +116,45 @@ public class ARMSvcMemory implements SvcMemory {
 
     private final Map<Integer, Svc> svcMap = new HashMap<>();
 
+    /** JNI 服务入口地址（去掉 thumb 位）到实际 svc 编号的映射，registerSvc 时登记。 */
+    private final Map<Long, Integer> jniSvcAddressMap = new HashMap<>();
+
+    /** JNI 函数名到 svc 编号的映射，bindJniSvc 时登记。 */
+    private final Map<String, Integer> jniSvcNameMap = new HashMap<>();
+
     @Override
     public Svc getSvc(int svcNumber) {
         return svcMap.get(svcNumber);
+    }
+
+    @Override
+    public int getJniSvcNumber(String name) {
+        if (name == null || name.isEmpty()) {
+            return -1;
+        }
+        Integer number = jniSvcNameMap.get(name); // 精确匹配、区分大小写
+        return number == null ? -1 : number;
+    }
+
+    @Override
+    public boolean bindJniSvc(String name, long address) {
+        if (name == null || !name.matches("[A-Za-z][A-Za-z0-9]*")) {
+            throw new IllegalArgumentException("无效的 JNI 函数名: " + name);
+        }
+        Integer number = jniSvcAddressMap.get(address & ~1L); // 忽略 thumb 位反查已登记地址
+        if (number == null) {
+            throw new IllegalArgumentException("未知的 JNI 服务地址: 0x" + Long.toHexString(address));
+        }
+        Integer old = jniSvcNameMap.get(name);
+        if (old != null) {
+            if (old.intValue() == number.intValue()) {
+                return true; // 同编号重复绑定，幂等
+            }
+            // 重名冲突：拒绝覆盖，保留原绑定不改
+            throw new IllegalArgumentException("JNI 函数名冲突: " + name + " 已绑定编号 " + old + "，新地址对应编号 " + number);
+        }
+        jniSvcNameMap.put(name, number);
+        return true;
     }
 
     @Override
@@ -151,7 +187,12 @@ public class ARMSvcMemory implements SvcMemory {
         if (svcMap.put(number, svc) != null) {
             throw new IllegalStateException();
         }
-        return svc.onRegister(this, number);
+        UnidbgPointer pointer = svc.onRegister(this, number);
+        if (pointer != null) {
+            // 记录入口地址（忽略 thumb 位）到实际编号，供 bindJniSvc 反查
+            jniSvcAddressMap.put(pointer.peer & ~1L, number);
+        }
+        return pointer;
     }
 
     @Override

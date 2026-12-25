@@ -338,9 +338,10 @@ public class fuxian extends AbstractJni implements IOResolver<AndroidFileIO> {
         object.callJniMethodObject(emulator, "nativeCollect(Ljava/lang/String;)Ljava/lang/String;", nativeCollect_str);
 //        System.out.println(arg1);
 //        new MemMonitor(emulator).init();
-                if (ENABLE_INSTRUMENTATION) {
-            emulator.traceCode(module.base, module.base + module.size);
-        }
+//        if (ENABLE_INSTRUMENTATION) {
+//            emulator.traceCode(module.base, module.base + module.size);
+//        }
+        emulator.traceCode(module.base, module.base + module.size);
         DvmObject object1=object.callJniMethodObject(emulator, "nativeSig(Landroid/content/Context;JLjava/lang/String;[B)Ljava/lang/String;", context, arg1, arg2, arg3);
         return object1.getValue().toString();
     }

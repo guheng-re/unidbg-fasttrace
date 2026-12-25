@@ -425,6 +425,25 @@ public abstract class UnixSyscallHandler<T extends NewFileIO> implements Syscall
             emulator.getMemory().setErrno(UnixEmulator.EBADF);
             return -1;
         }
+        // F_DUPFD = 0, F_DUPFD_CLOEXEC = 1030. bionic uses these to duplicate an apk fd.
+        if (cmd == 0 || cmd == 1030) {
+            int minFd = (int) arg;
+            if (minFd < 0) {
+                emulator.getMemory().setErrno(UnixEmulator.EINVAL);
+                return -1;
+            }
+            while (fdMap.containsKey(minFd)) {
+                minFd++;
+                if (minFd >= 1024) {
+                    emulator.getMemory().setErrno(UnixEmulator.EINVAL);
+                    return -1;
+                }
+            }
+            @SuppressWarnings("unchecked")
+            T dup = (T) file.dup2();
+            fdMap.put(minFd, dup);
+            return minFd;
+        }
         return file.fcntl(emulator, cmd, arg);
     }
 

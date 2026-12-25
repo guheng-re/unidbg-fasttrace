@@ -48,10 +48,28 @@ abstract class AbstractTask extends BaseTask implements Task {
 
     @Override
     public final void addSignalTask(SignalTask task) {
+        enqueueSignal(task, true, false);
+    }
+
+    @Override
+    public final void addSignalTask(SignalTask task, boolean notifyWaiter) {
+        enqueueSignal(task, notifyWaiter, true);
+    }
+
+    /** 入队信号：同类异步信号去重合并；notifyWaiter 决定是否打断当前等待者。 */
+    private void enqueueSignal(SignalTask task, boolean notifyWaiter, boolean coalesce) {
+        int signal = task.getSignalNumber();
+        if (coalesce && !task.isSynchronous() && signal > 0 && signal < 32) {
+            for (SignalTask queued : signalTaskList) {
+                if (queued.getSignalNumber() == signal && !queued.isHandling()) {
+                    return;
+                }
+            }
+        }
         signalTaskList.add(task);
 
         Waiter waiter = getWaiter();
-        if (waiter != null) {
+        if (notifyWaiter && waiter != null) {
             waiter.onSignal(task);
         }
     }

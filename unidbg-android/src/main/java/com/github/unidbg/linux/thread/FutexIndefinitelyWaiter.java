@@ -12,6 +12,11 @@ public class FutexIndefinitelyWaiter extends FutexWaiter {
         super(uaddr, val);
     }
 
+    /** 受控调度入口的无限等待：捕获原始调用信息，供 SA_RESTART 原指令重试。 */
+    public FutexIndefinitelyWaiter(Emulator<?> emulator, Pointer uaddr, int val) {
+        super(uaddr, val, SyscallRestart.capture(emulator));
+    }
+
     @Override
     protected void onContinueRunInternal(Emulator<?> emulator) {
         super.onContinueRunInternal(emulator);

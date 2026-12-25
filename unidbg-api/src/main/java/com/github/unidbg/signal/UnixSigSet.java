@@ -41,7 +41,8 @@ public class UnixSigSet implements SigSet {
     @Override
     public void removeSigNumber(int signum) {
         int bit = signum - 1;
-        this.mask &= (1L << bit);
+        // 只清目标位，保留其余待决位。
+        this.mask &= ~(1L << bit);
     }
 
     @Override

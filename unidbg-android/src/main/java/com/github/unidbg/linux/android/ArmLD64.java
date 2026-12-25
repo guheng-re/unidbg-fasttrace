@@ -55,7 +55,10 @@ public class ArmLD64 extends Dlfcn {
             switch (symbolName) {
                 case "dl_iterate_phdr":
                     return svcMemory.registerSvc(new Arm64Svc() {
-                        private MemoryBlock block;
+                        /** 枚举帧栈：每次调用压入一个帧（空枚举为空帧），与 owners 保持同序。 */
+                        final List<MemoryBlock> frames = new ArrayList<>();
+                        /** 调用归属：登记压帧时的调度任务编号；null 表示无调度任务（原生直调）。 */
+                        final List<Integer> owners = new ArrayList<>();
                         @Override
                         public UnidbgPointer onRegister(SvcMemory svcMemory, int svcNumber) {
                             try (Keystone keystone = new Keystone(KeystoneArchitecture.Arm64, KeystoneMode.LittleEndian)) {
@@ -90,6 +93,8 @@ public class ArmLD64 extends Dlfcn {
                                         "mov x16, #0x" + Integer.toHexString(Svc.POST_CALLBACK_SYSCALL_NUMBER),
                                         "svc #0",
 
+                                        // 跳过句柄压入的对齐垫字，恢复保存寄存器与调用方栈顶。
+                                        "add sp, sp, #0x8",
                                         "ldp x29, x30, [sp]",
                                         "add sp, sp, #0x10",
                                         "ret"));
@@ -104,10 +109,6 @@ public class ArmLD64 extends Dlfcn {
                         }
                         @Override
                         public long handle(Emulator<?> emulator) {
-                            if (block != null) {
-                                throw new IllegalStateException();
-                            }
-
                             RegisterContext context = emulator.getContext();
                             UnidbgPointer cb = context.getPointerArg(0);
                             UnidbgPointer data = context.getPointerArg(1);
@@ -122,8 +123,11 @@ public class ArmLD64 extends Dlfcn {
                             }
                             Collections.reverse(list);
                             final int size = UnidbgStructure.calculateSize(dl_phdr_info64.class);
-                            block = emulator.getMemory().malloc(size * list.size(), true);
-                            UnidbgPointer ptr = block.getPointer();
+                            // 每次调用压入独立帧；空枚举用空帧，后回调按调用归属配对取回释放。
+                            MemoryBlock block = list.isEmpty() ? null : emulator.getMemory().malloc(size * list.size(), true);
+                            frames.add(block);
+                            owners.add(PhdrOwnership.ownerOf(emulator));
+                            UnidbgPointer ptr = block == null ? null : block.getPointer();
                             Backend backend = emulator.getBackend();
                             UnidbgPointer sp = UnidbgPointer.register(emulator, Arm64Const.UC_ARM64_REG_SP);
                             if (log.isDebugEnabled()) {
@@ -131,6 +135,9 @@ public class ArmLD64 extends Dlfcn {
                             }
 
                             try {
+                                // 对齐垫字：与 NULL 终止字合计 16 字节，保证回调调用点 SP 保持 16 字节对齐。
+                                sp = sp.share(-8, 0);
+                                sp.setLong(0, 0);
                                 sp = sp.share(-8, 0);
                                 sp.setLong(0, 0); // NULL-terminated
 
@@ -164,7 +171,8 @@ public class ArmLD64 extends Dlfcn {
                                     ptr = ptr.share(size, 0);
                                 }
 
-                                return context.getLongArg(0);
+                                // 枚举结果由跳板携带（回调提前非零返回原样传出），svc 本身返回 0。
+                                return 0;
                             } finally {
                                 backend.reg_write(Arm64Const.UC_ARM64_REG_SP, sp.peer);
                             }
@@ -173,11 +181,11 @@ public class ArmLD64 extends Dlfcn {
                         public void handlePostCallback(Emulator<?> emulator) {
                             super.handlePostCallback(emulator);
 
-                            if (block == null) {
-                                throw new IllegalStateException();
+                            // 按调用归属配对释放：交错线程各自取回自己的帧，不再误释放他人仍在读的栈顶帧。
+                            MemoryBlock block = PhdrOwnership.takeOwnedFrame(emulator, frames, owners);
+                            if (block != null) {
+                                block.free();
                             }
-                            block.free();
-                            block = null;
                         }
                     }).peer;
                 case "dlerror":

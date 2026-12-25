@@ -9,7 +9,9 @@ import com.github.unidbg.linux.android.ElfLibraryRawFile;
 import com.github.unidbg.linux.android.dvm.apk.Apk;
 import com.github.unidbg.linux.android.dvm.apk.ApkFactory;
 import com.github.unidbg.linux.android.dvm.apk.AssetResolver;
+import com.github.unidbg.pointer.UnidbgPointer;
 import com.github.unidbg.spi.LibraryFile;
+import com.sun.jna.Pointer;
 import net.dongliu.apk.parser.bean.CertificateMeta;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,7 +40,59 @@ public abstract class BaseVM implements VM, DvmClassFactory {
 
     Jni jni;
 
+    /** 一个执行上下文拥有的局部引用与待定异常；主线程用 callerFrame，来宾线程任务各用独占帧。 */
+    public static final class LocalFrame {
+        final Map<Integer, ObjRef> objects = new HashMap<>();
+        DvmObject<?> throwable;
+
+        public LocalFrame copy() {
+            LocalFrame copy = new LocalFrame();
+            copy.restore(this);
+            return copy;
+        }
+
+        public void restore(LocalFrame saved) {
+            restoreReferences(objects, saved.objects);
+            throwable = saved.throwable;
+        }
+
+        /** 当前帧持有的局部引用数量，供恢复状态预算估算。 */
+        public int localCount() {
+            return objects.size();
+        }
+    }
+
+    private final LocalFrame callerFrame = new LocalFrame();
     DvmObject<?> throwable;
+
+    final LocalFrame localFrame() {
+        Object task = emulator.get(com.github.unidbg.thread.Task.TASK_KEY);
+        // 来宾线程任务（普通工作线程、异步回调）各用独占帧，主线程仍用 callerFrame。
+        return task instanceof JniThreadTask ? ((JniThreadTask) task).jniFrame() : callerFrame;
+    }
+
+    final DvmObject<?> pendingException() {
+        LocalFrame frame = localFrame();
+        return frame == callerFrame ? throwable : frame.throwable;
+    }
+
+    final void setPendingException(DvmObject<?> value) {
+        LocalFrame frame = localFrame();
+        if (frame == callerFrame) {
+            throwable = value;
+        } else {
+            frame.throwable = value;
+        }
+    }
+
+    private static void restoreReferences(Map<Integer, ObjRef> target, Map<Integer, ObjRef> source) {
+        target.clear();
+        for (Map.Entry<Integer, ObjRef> entry : source.entrySet()) {
+            ObjRef old = entry.getValue(), copy = new ObjRef(old.obj, old.weak);
+            copy.refCount = old.refCount;
+            target.put(entry.getKey(), copy);
+        }
+    }
 
     boolean verbose, verboseMethodOperation, verboseFieldOperation;
 
@@ -59,12 +113,26 @@ public abstract class BaseVM implements VM, DvmClassFactory {
 
     @Override
     public void throwException(DvmObject<?> throwable) {
-        this.throwable = throwable;
+        setPendingException(throwable);
     }
 
     @Override
     public final void setJni(Jni jni) {
         this.jni = jni;
+    }
+
+    /**
+     * 写入 JNIEnv 函数表槽位，并把该 JNI 函数名绑定到当前虚拟机的服务编号上。
+     * 供 DalvikVM / DalvikVM64 构造 JNIEnv 函数表时统一调用。
+     *
+     * @param table JNIEnv 函数表指针
+     * @param offset 槽位字节偏移
+     * @param function 服务入口指针
+     * @param name JNI 函数名（不带前导下划线）
+     */
+    protected final void setJniFunction(Pointer table, long offset, Pointer function, String name) {
+        table.setPointer(offset, function);
+        emulator.getSvcMemory().bindJniSvc(name, UnidbgPointer.nativeValue(function));
     }
 
     private final AndroidEmulator emulator;
@@ -99,7 +167,6 @@ public abstract class BaseVM implements VM, DvmClassFactory {
 
     final Map<Integer, ObjRef> globalObjectMap = new HashMap<>();
     final Map<Integer, ObjRef> weakGlobalObjectMap = new HashMap<>();
-    final Map<Integer, ObjRef> localObjectMap = new HashMap<>();
 
     private DvmClassFactory dvmClassFactory;
 
@@ -178,7 +245,7 @@ public abstract class BaseVM implements VM, DvmClassFactory {
                 globalObjectMap.put(hash, old);
             }
         } else {
-            localObjectMap.put(hash, new ObjRef(object, weak));
+            localFrame().objects.put(hash, new ObjRef(object, weak));
         }
         return hash;
     }
@@ -205,8 +272,9 @@ public abstract class BaseVM implements VM, DvmClassFactory {
     @Override
     public final <T extends DvmObject<?>> T getObject(int hash) {
         ObjRef ref;
-        if (localObjectMap.containsKey(hash)) {
-            ref = localObjectMap.get(hash);
+        Map<Integer, ObjRef> locals = localFrame().objects;
+        if (locals.containsKey(hash)) {
+            ref = locals.get(hash);
         } else if(globalObjectMap.containsKey(hash)) {
             ref = globalObjectMap.get(hash);
         } else {
@@ -221,15 +289,31 @@ public abstract class BaseVM implements VM, DvmClassFactory {
     }
 
     final void deleteLocalRefs() {
-        for (ObjRef ref : localObjectMap.values()) {
-            ref.obj.onDeleteRef();
-        }
-        localObjectMap.clear();
+        deleteLocalRefs(localFrame());
+    }
 
-        if (throwable != null) {
-            throwable.onDeleteRef();
-            throwable = null;
+    /** 清理指定帧的局部引用与异常；线程任务销毁时由任务自身调用，主线程仍走无参入口。 */
+    public final void deleteLocalRefs(LocalFrame frame) {
+        for (ObjRef ref : frame.objects.values()) {
+            releaseLocal(frame, ref.obj);
         }
+        frame.objects.clear();
+        if (frame == callerFrame && throwable != null) {
+            releaseLocal(frame, throwable);
+            throwable = null;
+        } else if (frame.throwable != null) {
+            releaseLocal(frame, frame.throwable);
+            frame.throwable = null;
+        }
+    }
+
+    private void releaseLocal(LocalFrame frame, DvmObject<?> obj) {
+        // 主线程帧仍持有或已是全局引用、待定异常的对象：工作线程帧清理时不触发 onDeleteRef。
+        if (frame != callerFrame && (callerFrame.objects.containsKey(obj.hashCode())
+                || throwable == obj || globalObjectMap.containsKey(obj.hashCode()))) {
+            return;
+        }
+        obj.onDeleteRef();
     }
 
     final void checkVersion(int version) {
@@ -364,7 +448,7 @@ public abstract class BaseVM implements VM, DvmClassFactory {
         for (Integer key : classMap.keySet()) {
             map.remove(key);
         }
-        System.err.println("globalObjectSize=" + globalObjectMap.size() + ", localObjectSize=" + localObjectMap.size() + ", weakGlobalObjectSize=" + weakGlobalObjectMap.size() + ", classSize=" + classMap.size() + ", globalObjectSize=" + map.size());
+        System.err.println("globalObjectSize=" + globalObjectMap.size() + ", localObjectSize=" + localFrame().objects.size() + ", weakGlobalObjectSize=" + weakGlobalObjectMap.size() + ", classSize=" + classMap.size() + ", globalObjectSize=" + map.size());
         System.err.println("heap: " + memoryUsage(heap) + ", nonHeap: " + memoryUsage(nonHeap));
     }
 

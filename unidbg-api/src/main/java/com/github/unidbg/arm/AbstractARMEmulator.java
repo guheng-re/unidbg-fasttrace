@@ -68,6 +68,12 @@ public abstract class AbstractARMEmulator<T extends NewFileIO> extends AbstractE
         backend.hook_add_new(new EventMemHook() {
             @Override
             public boolean hook(Backend backend, long address, int size, long value, Object user, UnmappedType unmappedType) {
+                // 记录故障证据后照常返回；执行退出后由 AbstractEmulator 转为来宾信号。
+                if (getSyscallHandler().supportsNativeFaults()) {
+                    noteNativeFault(com.github.unidbg.arm.backend.NativeFault.memory(false,
+                            backend.reg_read(ArmConst.UC_ARM_REG_PC).longValue(), address, size, value, unmappedType));
+                    return false;
+                }
                 RegisterContext context = getContext();
                 log.warn("{} memory failed: address=0x{}, size={}, value=0x{}, PC={}, LR={}", unmappedType, Long.toHexString(address), size, Long.toHexString(value), context.getPCPointer(), context.getLRPointer());
                 if (LoggerFactory.getLogger(AbstractEmulator.class).isDebugEnabled()) {
@@ -82,7 +88,8 @@ public abstract class AbstractARMEmulator<T extends NewFileIO> extends AbstractE
             public void detach() {
                 throw new UnsupportedOperationException();
             }
-        }, UnicornConst.UC_HOOK_MEM_READ_UNMAPPED | UnicornConst.UC_HOOK_MEM_WRITE_UNMAPPED | UnicornConst.UC_HOOK_MEM_FETCH_UNMAPPED, null);
+        }, UnicornConst.UC_HOOK_MEM_READ_UNMAPPED | UnicornConst.UC_HOOK_MEM_WRITE_UNMAPPED | UnicornConst.UC_HOOK_MEM_FETCH_UNMAPPED
+                | UnicornConst.UC_HOOK_MEM_READ_PROT | UnicornConst.UC_HOOK_MEM_WRITE_PROT | UnicornConst.UC_HOOK_MEM_FETCH_PROT, null);
 
         this.syscallHandler = createSyscallHandler(svcMemory);
 

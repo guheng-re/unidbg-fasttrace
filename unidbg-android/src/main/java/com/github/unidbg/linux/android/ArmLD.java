@@ -57,7 +57,10 @@ public class ArmLD extends Dlfcn {
             switch (symbolName) {
                 case "dl_iterate_phdr":
                     return svcMemory.registerSvc(new ArmSvc() {
-                        private MemoryBlock block;
+                        /** 枚举帧栈：每次调用压入一个帧（空枚举为空帧），与 owners 保持同序。 */
+                        final List<MemoryBlock> frames = new ArrayList<>();
+                        /** 调用归属：登记压帧时的调度任务编号；null 表示无调度任务（原生直调）。 */
+                        final List<Integer> owners = new ArrayList<>();
                         @Override
                         public UnidbgPointer onRegister(SvcMemory svcMemory, int svcNumber) {
                             try (Keystone keystone = new Keystone(KeystoneArchitecture.Arm, KeystoneMode.Arm)) {
@@ -91,10 +94,6 @@ public class ArmLD extends Dlfcn {
                         }
                         @Override
                         public long handle(Emulator<?> emulator) {
-                            if (block != null) {
-                                throw new IllegalStateException();
-                            }
-
                             RegisterContext context = emulator.getContext();
                             UnidbgPointer cb = context.getPointerArg(0);
                             UnidbgPointer data = context.getPointerArg(1);
@@ -109,8 +108,11 @@ public class ArmLD extends Dlfcn {
                             }
                             Collections.reverse(list);
                             final int size = UnidbgStructure.calculateSize(dl_phdr_info32.class);
-                            block = emulator.getMemory().malloc(size * list.size(), true);
-                            UnidbgPointer ptr = block.getPointer();
+                            // 每次调用压入独立帧；空枚举用空帧，后回调按调用归属配对取回释放。
+                            MemoryBlock block = list.isEmpty() ? null : emulator.getMemory().malloc(size * list.size(), true);
+                            frames.add(block);
+                            owners.add(PhdrOwnership.ownerOf(emulator));
+                            UnidbgPointer ptr = block == null ? null : block.getPointer();
                             Backend backend = emulator.getBackend();
                             UnidbgPointer sp = UnidbgPointer.register(emulator, ArmConst.UC_ARM_REG_SP);
                             if (log.isDebugEnabled()) {
@@ -118,6 +120,7 @@ public class ArmLD extends Dlfcn {
                             }
 
                             try {
+                                // 32 位入口压栈 20 字节加 NULL 终止字合计 24 字节，回调调用点已满足 8 字节对齐，无需垫字。
                                 sp = sp.share(-4, 0);
                                 sp.setInt(0, 0); // NULL-terminated
 
@@ -151,7 +154,8 @@ public class ArmLD extends Dlfcn {
                                     ptr = ptr.share(size, 0);
                                 }
 
-                                return context.getLongArg(0);
+                                // 枚举结果由跳板携带（回调提前非零返回原样传出），svc 本身返回 0。
+                                return 0;
                             } finally {
                                 backend.reg_write(ArmConst.UC_ARM_REG_SP, sp.peer);
                             }
@@ -160,11 +164,11 @@ public class ArmLD extends Dlfcn {
                         public void handlePostCallback(Emulator<?> emulator) {
                             super.handlePostCallback(emulator);
 
-                            if (block == null) {
-                                throw new IllegalStateException();
+                            // 按调用归属配对释放：交错线程各自取回自己的帧，不再误释放他人仍在读的栈顶帧。
+                            MemoryBlock block = PhdrOwnership.takeOwnedFrame(emulator, frames, owners);
+                            if (block != null) {
+                                block.free();
                             }
-                            block.free();
-                            block = null;
                         }
                     }).peer;
                 case "dlerror":

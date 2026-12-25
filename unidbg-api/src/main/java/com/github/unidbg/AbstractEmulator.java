@@ -62,6 +62,9 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
 
     protected long timeout = DEFAULT_TIMEOUT;
 
+    /** 引擎事件记录的本轮原生故障；只在一次执行内消费，不跨调用残留。 */
+    private com.github.unidbg.arm.backend.NativeFault nativeFault;
+
     private final RegisterContext registerContext;
 
     private final FileSystem<T> fileSystem;
@@ -309,6 +312,16 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
     }
 
     private boolean running;
+    private boolean strictExecution;
+
+    @Override
+    public final void setStrictExecution(boolean enabled) {
+        strictExecution = enabled;
+    }
+
+    public final boolean isStrictExecution() {
+        return strictExecution;
+    }
 
     @Override
     public boolean isRunning() {
@@ -371,6 +384,8 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
         final Pointer pointer = UnidbgPointer.pointer(this, begin);
         long start = 0;
         Thread exitHook = null;
+        // 每次执行独立消费故障记录，不携带上一轮的残留。
+        nativeFault = null;
         try {
             if (log.isDebugEnabled()) {
                 log.debug("emulate {} started sp={}", pointer, getStackPointer());
@@ -388,6 +403,11 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
                 Runtime.getRuntime().addShutdownHook(exitHook);
             }
             backend.emu_start(begin, until, 0, 0);
+            // 引擎正常返回但记录了故障（如非法指令已停引擎）：同样转为来宾故障。
+            com.github.unidbg.arm.backend.NativeFault recorded = takeNativeFault();
+            if (recorded != null) {
+                throw new com.github.unidbg.arm.backend.NativeFaultException(recorded);
+            }
             if (is64Bit()) {
                 return backend.reg_read(Arm64Const.UC_ARM64_REG_X0);
             } else {
@@ -395,6 +415,17 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
                 Number r1 = backend.reg_read(ArmConst.UC_ARM_REG_R1);
                 return (r0.intValue() & 0xffffffffL) | ((r1.intValue() & 0xffffffffL) << 32);
             }
+        } catch (com.github.unidbg.arm.backend.NativeFaultException e) {
+            // 原生执行退出后再投递来宾信号；处理器接收则挂起等待调度。
+            if (getSyscallHandler().handleNativeFault(this, e.fault)) {
+                return null;
+            }
+            // 无处理函数：与旧版一致吞掉故障，返回 -1 使任务标记完成而非在故障处无限重跑。
+            if (log.isDebugEnabled()) {
+                log.warn("emulate {} native fault swallowed sp={}, msg={}", pointer, getStackPointer(),
+                        e.fault.description());
+            }
+            return -1;
         } catch (ThreadContextSwitchException e) {
             e.syncReturnValue(this);
             if (log.isTraceEnabled()) {
@@ -404,6 +435,26 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
         } catch (PopContextException e) {
             throw e;
         } catch (RuntimeException e) {
+            // 引擎异常携带已记录故障：原生拒绝码一致且指令地址吻合时才转为来宾异常。
+            if (getSyscallHandler().supportsNativeFaults()) {
+                com.github.unidbg.arm.backend.NativeFault fault = takeNativeFault();
+                if (fault != null && fault.matchesEngineFailure(e)) {
+                    long pc = backend.reg_read(is64Bit() ? Arm64Const.UC_ARM64_REG_PC : ArmConst.UC_ARM_REG_PC).longValue();
+                    if ((is64Bit() ? pc : pc & 0xfffffffeL) == fault.programCounter) {
+                        com.github.unidbg.arm.backend.NativeFaultException translated =
+                                new com.github.unidbg.arm.backend.NativeFaultException(fault, e);
+                        if (getSyscallHandler().handleNativeFault(this, translated.fault)) {
+                            return null;
+                        }
+                        throw translated;
+                    }
+                }
+            }
+            RunnableTask task = threadDispatcher.getRunningTask();
+            // 严格执行或任务声明严格失败传播时，不把执行故障吞成兼容返回值。
+            if (strictExecution || task != null && task.requiresStrictExecution()) {
+                throw e;
+            }
             return handleEmuException(e, pointer, start);
         } finally {
             if (exitHook != null) {
@@ -413,6 +464,18 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
 
             log.debug("emulate {} finished sp={}, offset={}ms", pointer, getStackPointer(), System.currentTimeMillis() - start);
         }
+    }
+
+    /** 记录引擎事件中的原生故障（内存事件钩子与非法指令路径写入）；只保存证据，不抛宿主异常。 */
+    public final void noteNativeFault(com.github.unidbg.arm.backend.NativeFault fault) {
+        this.nativeFault = fault;
+    }
+
+    /** 取出并清除本轮记录的故障；保证每次执行至多消费一次故障。 */
+    private final com.github.unidbg.arm.backend.NativeFault takeNativeFault() {
+        com.github.unidbg.arm.backend.NativeFault fault = nativeFault;
+        nativeFault = null;
+        return fault;
     }
 
     private int handleEmuException(RuntimeException e, Pointer pointer, long start) {
@@ -450,7 +513,14 @@ public abstract class AbstractEmulator<T extends NewFileIO> implements Emulator<
 
             closeInternal();
 
-            backend.destroy();
+            try {
+                // 挂起任务仍在时关闭：先释放其持有的原生上下文，避免随后端一起泄漏。
+                if (threadDispatcher instanceof com.github.unidbg.thread.UniThreadDispatcher) {
+                    ((com.github.unidbg.thread.UniThreadDispatcher) threadDispatcher).releaseContexts();
+                }
+            } finally {
+                backend.destroy();
+            }
         } finally {
             closed = true;
         }

@@ -92,6 +92,11 @@ public interface Emulator<T extends NewFileIO> extends Closeable, ArmDisassemble
      */
     boolean isRunning();
 
+    /** 开启后，未处理的模拟执行异常直接抛出，不再转换为兼容返回值。 */
+    default void setStrictExecution(boolean enabled) {
+        throw new UnsupportedOperationException("此模拟器未实现严格执行");
+    }
+
     /**
      * show all registers
      */
@@ -154,6 +159,9 @@ public interface Emulator<T extends NewFileIO> extends Closeable, ArmDisassemble
 
     void set(String key, Object value);
     <V> V get(String key);
+
+    /** 记录引擎事件中的原生故障；默认不记录，AbstractEmulator 保存证据供执行退出后转换。 */
+    default void noteNativeFault(com.github.unidbg.arm.backend.NativeFault fault) { }
 
     /**
      * Get Objective-C class name for the object at the given address.

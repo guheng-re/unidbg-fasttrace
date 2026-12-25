@@ -13,6 +13,8 @@ import org.slf4j.LoggerFactory;
 import unicorn.Arm64Const;
 import unicorn.ArmConst;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Stack;
 
 public abstract class BaseTask implements RunnableTask {
@@ -35,6 +37,15 @@ public abstract class BaseTask implements RunnableTask {
     @Override
     public Waiter getWaiter() {
         return waiter;
+    }
+
+    /** 信号首次投递时把处理动作标志交给可运行的等待者；重启/中断语义由等待者自行判定。 */
+    @Override
+    public void prepareSignalDelivery(Emulator<?> emulator, long actionFlags) {
+        Waiter waiter = getWaiter();
+        if (waiter != null && waiter.canDispatch()) {
+            waiter.onSignalDelivery(emulator, actionFlags);
+        }
     }
 
     @Override
@@ -84,6 +95,12 @@ public abstract class BaseTask implements RunnableTask {
     protected final Number continueRun(AbstractEmulator<?> emulator, long until) {
         Backend backend = emulator.getBackend();
         backend.context_restore(this.context);
+        Waiter waiter = getWaiter();
+        if (waiter != null) {
+            // onContinueRun 可能为系统调用重启回拨 PC；执行位置必须在其后读取。
+            waiter.onContinueRun(emulator);
+            setWaiter(emulator, null);
+        }
         long pc;
         if (emulator.is32Bit()) {
             pc = backend.reg_read(ArmConst.UC_ARM_REG_PC).intValue() & 0xfffffffeL;
@@ -95,11 +112,6 @@ public abstract class BaseTask implements RunnableTask {
         }
         if (log.isDebugEnabled()) {
             log.debug("continue run task={}, pc={}, until=0x{}", this, UnidbgPointer.pointer(emulator, pc), Long.toHexString(until));
-        }
-        Waiter waiter = getWaiter();
-        if (waiter != null) {
-            waiter.onContinueRun(emulator);
-            setWaiter(emulator, null);
         }
         return emulator.emulate(pc, until);
     }
@@ -119,6 +131,28 @@ public abstract class BaseTask implements RunnableTask {
 
         if (destroyListener != null) {
             destroyListener.onDestroy(emulator);
+        }
+        // 附加清理动作按登记顺序执行；不覆盖既有销毁监听器。
+        for (Runnable action : destroyActions) {
+            action.run();
+        }
+        destroyActions.clear();
+    }
+
+    private final List<Runnable> destroyActions = new ArrayList<>();
+
+    /** 登记一项销毁时的附加清理动作；与既有销毁监听器并存，仅在本任务销毁时执行一次。 */
+    public void addDestroyAction(Runnable action) {
+        if (action != null) {
+            destroyActions.add(action);
+        }
+    }
+
+    /** 模拟器终止时仅释放仍持有的原生上下文，不再次调用用户销毁监听器。 */
+    final void releaseContext(Emulator<?> emulator) {
+        if (this.context != 0) {
+            emulator.getBackend().context_free(this.context);
+            this.context = 0;
         }
     }
 

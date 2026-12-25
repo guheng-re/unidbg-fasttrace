@@ -28,6 +28,7 @@ import com.github.unidbg.linux.thread.FutexNanoSleepWaiter;
 import com.github.unidbg.linux.thread.FutexWaiter;
 import com.github.unidbg.linux.thread.MarshmallowThread;
 import com.github.unidbg.linux.thread.NanoSleepWaiter;
+import com.github.unidbg.linux.thread.SignalWaiter;
 import com.github.unidbg.pointer.UnidbgPointer;
 import com.github.unidbg.pointer.UnidbgStructure;
 import com.github.unidbg.signal.SigSet;
@@ -179,9 +180,18 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
                 "读取配置的补充组 getgroups");
     }
 
-    protected final int getConfiguredTid(Emulator<?> emulator, int fallback) {
+    /** 配置描述主线程；工作线程与异步回调必须和所属调度任务的编号一致。 */
+    public static int currentTid(Emulator<?> emulator, int fallback) {
+        Task task = emulator.get(Task.TASK_KEY);
+        if (task != null && !task.isMainThread()) {
+            return task.getId();
+        }
         TraceEnvironmentConfig config = TraceEnvironmentConfig.get(emulator);
         return config == null ? fallback : config.getTid(fallback);
+    }
+
+    protected final int getConfiguredTid(Emulator<?> emulator, int fallback) {
+        return currentTid(emulator, fallback);
     }
 
     protected final int getConfiguredUid(Emulator<?> emulator, int fallback) {
@@ -905,43 +915,68 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
     @Override
     protected int sigprocmask(Emulator<?> emulator, int how, Pointer set, Pointer oldset) {
         Task task = emulator.get(Task.TASK_KEY);
-        SignalOps signalOps = task.isMainThread() ? emulator.getThreadDispatcher() : task;
+        SignalOps signalOps = task == null || task.isMainThread() ? emulator.getThreadDispatcher() : task;
         SigSet old = signalOps.getSigMaskSet();
-        if (oldset != null && old != null) {
-            if (emulator.is32Bit()) {
-                oldset.setInt(0, (int) old.getMask());
+        long previous = old == null ? 0 : old.getMask();
+        if (set != null && how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) {
+            return -UnixEmulator.EINVAL;
+        }
+        long supplied = set == null ? 0 : emulator.is64Bit() ? set.getLong(0) : set.getInt(0) & 0xffffffffL;
+        if (oldset != null) {
+            if (emulator.is64Bit()) {
+                oldset.setLong(0, previous);
             } else {
-                oldset.setLong(0, old.getMask());
+                oldset.setInt(0, (int) previous);
             }
         }
         if (set == null) {
             return 0;
         }
-        long mask = emulator.is32Bit() ? set.getInt(0) : set.getLong(0);
-        switch (how) {
-            case SIG_BLOCK:
-                if (old == null) {
-                    SigSet sigSet = new UnixSigSet(mask);
-                    SigSet sigPendingSet = new UnixSigSet(0);
-                    signalOps.setSigMaskSet(sigSet);
-                    signalOps.setSigPendingSet(sigPendingSet);
-                } else {
-                    old.blockSigSet(mask);
-                }
-                return 0;
-            case SIG_UNBLOCK:
-                if (old != null) {
-                    old.unblockSigSet(mask);
-                }
-                return 0;
-            case SIG_SETMASK:
-                SigSet sigSet = new UnixSigSet(mask);
-                SigSet sigPendingSet = new UnixSigSet(0);
-                signalOps.setSigMaskSet(sigSet);
-                signalOps.setSigPendingSet(sigPendingSet);
-                return 0;
+        // 9、19 不可被屏蔽；更换屏蔽集合不清空既有待决信号。
+        long unmaskable = (1L << (SIGKILL - 1)) | (1L << (SIGSTOP - 1));
+        long changed = (how == SIG_BLOCK ? previous | supplied : how == SIG_UNBLOCK ? previous & ~supplied : supplied) & ~unmaskable;
+        if (old == null) {
+            signalOps.setSigMaskSet(new UnixSigSet(changed));
+        } else {
+            old.setMask(changed);
         }
-        return super.sigprocmask(emulator, how, set, oldset);
+        // 解除屏蔽后先进入处理函数再继续原任务：主动让出一次触发调度。
+        if (task != null) {
+            for (com.github.unidbg.signal.SignalTask signal : task.getSignalTaskList()) {
+                int number = signal.getSignalNumber();
+                if (!signal.isHandling() && number > 0 && (changed & (1L << (number - 1))) == 0) {
+                    throw new ThreadContextSwitchException().setReturnValue(0);
+                }
+            }
+        }
+        return 0;
+    }
+
+    /** 信号第一次实际投递时的处理层副作用：SA_RESETHAND 立即生效；队列中不再有同号未处理帧时清待决位。 */
+    @Override
+    public void onSignalDelivery(Emulator<?> emulator, int signal) {
+        SigAction action = sigActionMap.get(signal);
+        if (action != null && action.hasHandler() && (action.getFlags() & SigAction.SA_RESETHAND) != 0) {
+            sigActionMap.remove(signal);
+        }
+        Task task = emulator.get(Task.TASK_KEY);
+        SignalOps ops = task == null || task.isMainThread() ? emulator.getThreadDispatcher() : task;
+        SigSet pending = ops.getSigPendingSet();
+        if (pending != null) {
+            boolean more = false;
+            RunnableTask running = emulator.getThreadDispatcher().getRunningTask();
+            if (task != null) {
+                for (com.github.unidbg.signal.SignalTask queued : task.getSignalTaskList()) {
+                    if (queued != running && queued.getSignalNumber() == signal && !queued.isHandling()) {
+                        more = true;
+                        break;
+                    }
+                }
+            }
+            if (!more) {
+                pending.removeSigNumber(signal);
+            }
+        }
     }
 
     protected int rt_sigpending(Emulator<AndroidFileIO> emulator) {
@@ -980,6 +1015,16 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
         Pointer uaddr = context.getPointerArg(0);
         int futex_op = context.getIntArg(1);
         int val = context.getIntArg(2);
+        // 无效/未对齐/不可读的客户地址按内核语义回退，不让宿主异常。
+        if (uaddr == null) {
+            return -UnixEmulator.EFAULT;
+        }
+        if ((UnidbgPointer.nativeValue(uaddr) & 3) != 0) {
+            return -UnixEmulator.EINVAL;
+        }
+        if (!hasReadableAccess(emulator, UnidbgPointer.nativeValue(uaddr), 4)) {
+            return -UnixEmulator.EFAULT;
+        }
         int old = uaddr.getInt(0);
         boolean isPrivate = (futex_op & FUTEX_PRIVATE_FLAG) != 0;
         int cmd = futex_op & FUTEX_CMD_MASK;
@@ -990,11 +1035,20 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
         Task task = emulator.get(Task.TASK_KEY);
         switch (cmd) {
             case FUTEX_WAIT:
+                Pointer timeout = context.getPointerArg(3);
+                if (timeout != null && !hasReadableAccess(emulator, UnidbgPointer.nativeValue(timeout), emulator.is64Bit() ? 16 : 8)) {
+                    return -UnixEmulator.EFAULT;
+                }
+                TimeSpec timeSpec = timeout == null ? null : TimeSpec.createTimeSpec(emulator, timeout);
+                if (timeSpec != null && (timeSpec.getTvSec() < 0 || timeSpec.getTvNsec() < 0 || timeSpec.getTvNsec() >= 1000000000L)) {
+                    return -UnixEmulator.EINVAL;
+                }
                 if (old != val) {
                     return -UnixEmulator.EAGAIN;
                 }
-                Pointer timeout = context.getPointerArg(3);
-                TimeSpec timeSpec = timeout == null ? null : TimeSpec.createTimeSpec(emulator, timeout);
+                if (timeSpec != null && timeSpec.getTvSec() == 0 && timeSpec.getTvNsec() == 0) {
+                    return -ETIMEDOUT;
+                }
                 int mtype = val & MUTEX_TYPE_MASK;
                 int shared = val & MUTEX_SHARED_MASK;
                 if (log.isDebugEnabled()) {
@@ -1003,9 +1057,10 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
                 RunnableTask runningTask = emulator.getThreadDispatcher().getRunningTask();
                 if (threadDispatcherEnabled && runningTask != null) {
                     if (timeSpec == null) {
-                        runningTask.setWaiter(emulator, new FutexIndefinitelyWaiter(uaddr, val));
+                        // 受控调度入口的无限等待：捕获原始调用信息，供 SA_RESTART 原指令重试。
+                        runningTask.setWaiter(emulator, new FutexIndefinitelyWaiter(emulator, uaddr, val));
                     } else {
-                        runningTask.setWaiter(emulator, new FutexNanoSleepWaiter(uaddr, val, timeSpec));
+                        runningTask.setWaiter(emulator, new FutexNanoSleepWaiter(emulator, uaddr, val, timeSpec));
                     }
                     throw new ThreadContextSwitchException();
                 }
@@ -1018,27 +1073,11 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
                 if (log.isDebugEnabled()) {
                     log.debug("futex FUTEX_WAKE val=0x{}, old={}, task={}", Integer.toHexString(val), old, task);
                 }
-                if (emulator.getThreadDispatcher().getTaskCount() <= 1) {
-                    return 0;
-                }
-                int count = 0;
-                for (Task t : emulator.getThreadDispatcher().getTaskList()) {
-                    Waiter waiter = t.getWaiter();
-                    if (waiter instanceof FutexWaiter) {
-                        if (((FutexWaiter) waiter).wakeUp(uaddr)) {
-                            if (++count >= val) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (count > 0) {
+                int count = wakeFutexWaiters(emulator, uaddr, val);
+                if (count > 0 && emulator.getThreadDispatcher().getRunningTask() != null) {
                     throw new ThreadContextSwitchException().setReturnValue(count);
                 }
-                if (threadDispatcherEnabled && task != null) {
-                    throw new ThreadContextSwitchException().setReturnValue(1);
-                }
-                return 0;
+                return count;
             case FUTEX_CMP_REQUEUE:
                 if (log.isDebugEnabled()) {
                     log.debug("futex FUTEX_CMP_REQUEUE val=0x{}, old={}, task={}", Integer.toHexString(val), old, task);
@@ -1052,32 +1091,163 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
         }
     }
 
+    /** FUTEX_WAKE 计数语义：同址至多唤醒 limit 位等待者，返回实际唤醒数；limit<=0 时不唤醒任何人，与内核一致。
+     * 扫描范围包含排队中尚未入列的任务与正在处理中的信号帧等待者，回调线程的唤醒也能命中。 */
+    private int wakeFutexWaiters(Emulator<?> emulator, Pointer uaddr, int limit) {
+        int count = 0;
+        if (limit <= 0) {
+            return count;
+        }
+        wakeTasks:
+        for (Task t : emulator.getThreadDispatcher().getAllTasks()) {
+            List<RunnableTask> waiting = new ArrayList<>();
+            waiting.add(t);
+            for (com.github.unidbg.signal.SignalTask signal : t.getSignalTaskList()) {
+                if (signal.isHandling()) {
+                    waiting.add(signal);
+                }
+            }
+            for (RunnableTask task : waiting) {
+                Waiter waiter = task.getWaiter();
+                if (waiter instanceof FutexWaiter && ((FutexWaiter) waiter).wakeUp(uaddr)) {
+                    if (++count >= limit) {
+                        break wakeTasks;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    /** 客户地址可读性探测；未映射或不可读时返回 false，供 futex 参数校验回退 EFAULT。 */
+    private boolean hasReadableAccess(Emulator<?> emulator, long address, int size) {
+        try {
+            emulator.getBackend().mem_read(address, size);
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** 客户地址可写性探测；未映射或不可写时返回 false，供 siginfo 输出校验回退 EFAULT。 */
+    private boolean hasWritableAccess(Emulator<?> emulator, long address, int size) {
+        try {
+            emulator.getBackend().mem_write(address, new byte[size]);
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** 同步信号等待：校验参数并先消费既有待决信号；无匹配时挂起等待相匹配的异步信号，
+     * 命中返回真实信号号，超时或无匹配按 -EAGAIN/-EINTR 写回。 */
     protected int rt_sigtimedwait(Emulator<AndroidFileIO> emulator) {
         RegisterContext context = emulator.getContext();
         Pointer set = context.getPointerArg(0);
         Pointer info = context.getPointerArg(1);
         Pointer timeout = context.getPointerArg(2);
-        int sigsetsize = context.getIntArg(3);
-        long mask = emulator.is32Bit() ? set.getInt(0) : set.getLong(0);
-        Task task = emulator.get(Task.TASK_KEY);
-        SigSet sigSet = new UnixSigSet(mask);
-        SignalOps signalOps = task.isMainThread() ? emulator.getThreadDispatcher() : task;
-        SigSet sigPendingSet = signalOps.getSigPendingSet();
-        if (sigPendingSet != null) {
-            for (Integer signum : sigSet) {
-                if (sigPendingSet.containsSigNumber(signum)) {
-                    sigPendingSet.removeSigNumber(signum);
-                    return signum;
-                }
+        long sigsetsize = emulator.is64Bit() ? context.getLongArg(3) : context.getIntArg(3) & 0xffffffffL;
+        if (sigsetsize != 8) {
+            return -UnixEmulator.EINVAL;
+        }
+        if (set == null || !hasReadableAccess(emulator, UnidbgPointer.nativeValue(set), 8)) {
+            return -UnixEmulator.EFAULT;
+        }
+        // 9 (SIGKILL) 与 19 (SIGSTOP) 不参与同步消费。
+        long mask = set.getLong(0) & ~((1L << 8) | (1L << 18));
+        long seconds = -1, nanos = -1;
+        if (timeout != null) {
+            if (!hasReadableAccess(emulator, UnidbgPointer.nativeValue(timeout), emulator.is64Bit() ? 16 : 8)) {
+                return -UnixEmulator.EFAULT;
+            }
+            seconds = emulator.is64Bit() ? timeout.getLong(0) : timeout.getInt(0);
+            nanos = emulator.is64Bit() ? timeout.getLong(8) : timeout.getInt(4);
+            if (seconds < 0 || nanos < 0 || nanos >= 1000000000L) {
+                return -UnixEmulator.EINVAL;
             }
         }
-        if (!task.isMainThread()) {
-            throw new ThreadContextSwitchException().setReturnValue(-UnixEmulator.EINTR);
+        Task task = emulator.get(Task.TASK_KEY);
+        // 消费队列一致性：待决位与对应未处理信号帧同步移除；命中即刻返回信号号。
+        int consumed = consumePendingSignal(emulator, task, mask, info);
+        if (consumed != 0) {
+            return consumed;
         }
-        log.info("rt_sigtimedwait set={}, info={}, timeout={}, sigsetsize={}, sigSet={}, task={}", set, info, timeout, sigsetsize, sigSet, task);
-        Logger log = LoggerFactory.getLogger(AbstractEmulator.class);
+        if (seconds == 0 && nanos == 0) {
+            return -UnixEmulator.EAGAIN;
+        }
         if (log.isDebugEnabled()) {
-            emulator.attach().debug("rt_sigtimedwait sigSet=" + sigSet);
+            emulator.attach().debug("rt_sigtimedwait sigSet=" + new UnixSigSet(mask) + ", timeout=" + seconds + "s+" + nanos + "ns");
+        }
+        RunnableTask running = emulator.getThreadDispatcher().getRunningTask();
+        if (task == null || running == null) {
+            throw new UnsupportedOperationException("阻塞信号等待需要受控调度入口，请使用模块函数调用");
+        }
+        Long duration = timeout == null ? null
+                : seconds > (Long.MAX_VALUE - nanos) / 1000000000L ? Long.MAX_VALUE : seconds * 1000000000L + nanos;
+        running.setWaiter(emulator, new SignalWaiter(emulator, this, task, mask, info, duration));
+        throw new ThreadContextSwitchException();
+    }
+
+    /** 待决集合中是否存在掩码内信号；9、19 不计入同步消费。 */
+    public final boolean hasPendingSignal(Emulator<?> emulator, Task task, long mask) {
+        SignalOps signalOps = task == null || task.isMainThread() ? emulator.getThreadDispatcher() : task;
+        SigSet pending = signalOps.getSigPendingSet();
+        return pending != null && (pending.getMask() & mask) != 0;
+    }
+
+    /** 同步消费：移除待决位并同摘对应未处理信号帧；仍有同号排队帧时保留待决位。 */
+    public final int consumePendingSignal(Emulator<?> emulator, Task task, long mask) {
+        return consumePendingSignal(emulator, task, mask, null);
+    }
+
+    /** 先出队再拷贝信息；输出故障不把已消费的信号放回；等待续跑与即时消费共用此路径。 */
+    public final int consumePendingSignal(Emulator<?> emulator, Task task, long mask, Pointer info) {
+        SignalOps signalOps = task == null || task.isMainThread() ? emulator.getThreadDispatcher() : task;
+        SigSet sigPendingSet = signalOps.getSigPendingSet();
+        if (sigPendingSet == null) {
+            return 0;
+        }
+        for (Integer signum : new UnixSigSet(mask & ~((1L << 8) | (1L << 18)))) {
+            if (sigPendingSet.containsSigNumber(signum)) {
+                com.github.unidbg.signal.SignalTask consumed = null;
+                if (task != null) {
+                    for (com.github.unidbg.signal.SignalTask pending : task.getSignalTaskList()) {
+                        if (pending.getSignalNumber() == signum && !pending.isHandling()) {
+                            consumed = pending;
+                            break;
+                        }
+                    }
+                }
+                if (consumed != null) {
+                    task.removeSignalTask(consumed);
+                    consumed.destroy(emulator);
+                }
+                boolean remaining = false;
+                if (task != null) {
+                    for (com.github.unidbg.signal.SignalTask pending : task.getSignalTaskList()) {
+                        remaining |= pending.getSignalNumber() == signum && !pending.isHandling();
+                    }
+                }
+                if (!remaining) {
+                    sigPendingSet.removeSigNumber(signum);
+                }
+                if (info != null) {
+                    // 输出信息在消费之后写入；不可写时按 EFAULT 上报，已消费的信号不回放。
+                    byte[] bytes = new byte[128];
+                    if (consumed instanceof SignalTask) {
+                        Pointer recorded = ((SignalTask) consumed).getSigInfo();
+                        if (recorded != null) {
+                            bytes = emulator.getBackend().mem_read(UnidbgPointer.nativeValue(recorded), 128);
+                        }
+                    }
+                    if (!hasWritableAccess(emulator, UnidbgPointer.nativeValue(info), 128)) {
+                        return -UnixEmulator.EFAULT;
+                    }
+                    info.write(0, bytes, 0, bytes.length);
+                    info.setInt(0, signum);
+                }
+                return signum;
+            }
         }
         return 0;
     }
@@ -1104,7 +1274,7 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
         }
         if (task != null) {
             SigAction sigAction = sigActionMap.get(sig);
-            return processSignal(emulator.getThreadDispatcher(), sig, task, sigAction, info);
+            return processSignal(emulator, sig, task, sigAction, info);
         }
         throw new UnsupportedOperationException();
     }
@@ -1350,16 +1520,30 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
         RegisterContext context = emulator.getContext();
         int status = context.getIntArg(0);
         Task task = emulator.get(Task.TASK_KEY);
-        if (task instanceof ThreadTask) {
-            ThreadTask threadTask = (ThreadTask) task;
-            threadTask.setExitStatus(status);
-            throw new ThreadContextSwitchException().setReturnValue(0);
+        // 线程任务记录退出状态；主线程退出且无其它存活任务时进程随之退出，在调度边界统一清理。
+        emulator.getThreadDispatcher().exitThread(task, status);
+        wakeClearedIdWaiters(emulator, task);
+        throw new ThreadContextSwitchException().setReturnValue(0);
+    }
+
+    /** CLONE_CHILD_CLEARTID 内核语义：线程退出清零线程号字后，至多唤醒一位在该字上等待的 futex 等待者，
+     * 使真实 libc 的 pthread_join 能够返回。退出线程自身的上下文切换由随后的抛异常完成。 */
+    private void wakeClearedIdWaiters(Emulator<?> emulator, Task task) {
+        if (!(task instanceof MarshmallowThread)) {
+            return;
         }
-        System.out.println("exit status=" + status);
-        if (LoggerFactory.getLogger(AbstractEmulator.class).isDebugEnabled()) {
-            emulator.attach().debug("exit status=" + status);
+        Pointer tidptr = ((MarshmallowThread) task).getTidptr();
+        if (tidptr == null) {
+            return;
         }
-        emulator.getBackend().emu_stop();
+        // 与正常 FUTEX_WAKE 复用同一计数逻辑：至多唤醒 limit 位，没有可唤醒者时不唤醒任何人。
+        wakeFutexWaiters(emulator, tidptr, 1);
+    }
+
+    /** 整个进程退出：状态码入进程状态，调度边界完成清理并报告；绝不结束宿主。 */
+    protected final void exitGroup(Emulator<?> emulator) {
+        emulator.getThreadDispatcher().exitProcess(emulator.getContext().getIntArg(0));
+        throw new ThreadContextSwitchException();
     }
 
     private static final int SIGKILL = 9;
@@ -1406,6 +1590,67 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
         return 0;
     }
 
+    @Override
+    public final boolean supportsNativeFaults() {
+        return true;
+    }
+
+    /** 引擎原生故障转来宾信号：无处理函数则带故障证据终止模拟进程；有处理函数则排入信号帧投递。
+     * 显式信号（kill/tgkill）不走此路径，因此其故障证据保持为空。 */
+    @Override
+    public final boolean handleNativeFault(Emulator<?> emulator, com.github.unidbg.arm.backend.NativeFault fault) {
+        Task task = emulator.get(Task.TASK_KEY);
+        if (task == null || emulator.getThreadDispatcher().getRunningTask() == null) {
+            return false;
+        }
+        int signal = fault.isIllegalInstruction() ? 4 : 11;
+        int code = fault.access != null && fault.access.isProtectionViolation() ? 2 : 1;
+        SignalOps ops = task.isMainThread() ? emulator.getThreadDispatcher() : task;
+        forceFaultDisposition(ops, signal);
+        SigAction action = sigActionMap.get(signal);
+        if (action == null || !action.hasHandler()) {
+            // 无处理函数：与旧版一致——不投递信号、不终止进程，让 emulate 吞掉故障并把任务标记完成，
+            // 避免在故障指令处无限重跑。返回 false 使 NativeFaultException 向 emulate 传播。
+            if (log.isDebugEnabled()) {
+                log.debug("native fault no handler: {}", fault.description());
+            }
+            return false;
+        }
+        // 有处理函数：构造 siginfo（信号编号、原因码、故障地址）排入信号帧，调度边界投递。
+        java.nio.ByteBuffer bytes = java.nio.ByteBuffer.allocate(128).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        bytes.putInt(0, signal);
+        bytes.putInt(8, code);
+        if (emulator.is64Bit()) {
+            bytes.putLong(16, fault.address);
+        } else {
+            bytes.putInt(12, (int) fault.address);
+        }
+        com.github.unidbg.memory.MemoryBlock block = emulator.getMemory().malloc(128, true);
+        block.getPointer().write(0, bytes.array(), 0, 128);
+        SigSet pending = ops.getSigPendingSet();
+        if (pending == null) {
+            pending = new UnixSigSet(0);
+            ops.setSigPendingSet(pending);
+        }
+        pending.addSigNumber(signal);
+        task.addSignalTask(new SignalTask(signal, action, block.getPointer()).withOwnedSigInfo(block), false);
+        return true;
+    }
+
+    /** 故障信号绕过屏蔽与默认处置：解除屏蔽并把 SIG_IGN 复位，确保已安装的处理函数能接管。 */
+    private void forceFaultDisposition(SignalOps ops, int signal) {
+        SigSet blocked = ops.getSigMaskSet();
+        SigAction action = sigActionMap.get(signal);
+        if (blocked != null && blocked.containsSigNumber(signal) || action != null && action.getSaHandler() == 1) {
+            if (action != null) {
+                action.setSaHandler(0);
+            }
+            if (blocked != null) {
+                blocked.removeSigNumber(signal);
+            }
+        }
+    }
+
     protected int kill(Emulator<?> emulator) {
         RegisterContext context = emulator.getContext();
         int pid = context.getIntArg(0);
@@ -1413,33 +1658,114 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
         if (log.isDebugEnabled()) {
             log.debug("kill pid={}, sig={}", pid, sig);
         }
-        if (sig == 0) {
-            return 0;
-        }
         if (sig < 0 || sig > 64) {
             return -UnixEmulator.EINVAL;
         }
         Task task = emulator.get(Task.TASK_KEY);
-        if ((pid == 0 || pid == emulator.getPid()) && task != null) {
-            SigAction action = sigActionMap.get(sig);
-            return processSignal(emulator.getThreadDispatcher(), sig, task, action, null);
+        if (emulator.getThreadDispatcher().getProcessState().isExited()) {
+            return -UnixEmulator.ESRCH;
         }
-        throw new UnsupportedOperationException("kill pid=" + pid + ", sig=" + sig + ", LR=" + context.getLRPointer());
+        if (pid == 0 || pid == emulator.getPid() || pid < -1 && -(long) pid == getConfiguredPgid(emulator, emulator.getPid())) {
+            if (sig == 0) {
+                return 0; // 0 号信号只检查存在性，不投递。
+            }
+            if (task == null) {
+                task = emulator.getThreadDispatcher().findTask(0);
+            }
+            if (task == null) {
+                return -UnixEmulator.ESRCH;
+            }
+            SigAction action = sigActionMap.get(sig);
+            return processSignal(emulator, sig, task, action, null, true);
+        }
+        return -UnixEmulator.ESRCH;
     }
 
-    private int processSignal(ThreadDispatcher threadDispatcher, int sig, Task task, SigAction action, Pointer sig_info) {
-        if (action != null) {
-            SignalOps signalOps = task.isMainThread() ? threadDispatcher : task;
-            SigSet sigMaskSet = signalOps.getSigMaskSet();
-            SigSet sigPendingSet = signalOps.getSigPendingSet();
-            if (sigMaskSet == null || !sigMaskSet.containsSigNumber(sig)) {
-                task.addSignalTask(new SignalTask(sig, action, sig_info));
+    // 来宾通过 gettid 拿到的是配置线程号，调度器内部主任务仍以进程号索引。
+    private static Task findSignalTarget(Emulator<?> emulator, int tid) {
+        ThreadDispatcher dispatcher = emulator.getThreadDispatcher();
+        TraceEnvironmentConfig config = TraceEnvironmentConfig.get(emulator);
+        if (config != null && tid == config.getTid(emulator.getPid())) {
+            return dispatcher.findTask(0);
+        }
+        return dispatcher.findTask(tid);
+    }
+
+    private int processSignal(Emulator<?> emulator, int sig, Task task, SigAction action, Pointer sig_info) {
+        return processSignal(emulator, sig, task, action, sig_info, true);
+    }
+
+    // processWide: kill() 面向整个进程；tkill/tgkill 面向单个线程。
+    // 线程定向的 SIGKILL/SIGSTOP 无处理函数时只入队（与旧版一致），不终止整个模拟进程。
+    private int processSignal(Emulator<?> emulator, int sig, Task task, SigAction action, Pointer sig_info,
+                              boolean processWide) {
+        ThreadDispatcher threadDispatcher = emulator.getThreadDispatcher();
+        if (sig == 18) {
+            // SIGCONT：清掉被忽略的停止类待决信号并恢复进程。
+            for (int stop : new int[] { 19, 20, 21, 22 }) {
+                discardIgnoredPending(emulator, stop);
+            }
+            threadDispatcher.continueProcess();
+        } else if (SigAction.isStop(sig)) {
+            discardIgnoredPending(emulator, 18);
+        }
+        SignalOps signalOps = task.isMainThread() ? threadDispatcher : task;
+        SigSet sigMaskSet = signalOps.getSigMaskSet();
+        boolean blocked = sig != 9 && sig != 19 && sigMaskSet != null && sigMaskSet.containsSigNumber(sig);
+        // 无处理函数的默认致命信号只在全进程定向（kill）时终止模拟进程；
+        // 线程定向（tkill/tgkill，包括来宾自伤/abort）无处理函数时只入队，与旧版行为一致。
+        boolean fatalNoHandler = processWide && sig != 9 && sig != 19
+                && !blocked && !SigAction.isIgnored(sig, action)
+                && (action == null || !action.hasHandler());
+        if ((sig == 9 || sig == 19) && processWide || fatalNoHandler) {
+            // 默认致命信号终止模拟进程（保留故障证据），SIGSTOP 族暂停；只影响来宾，不触碰宿主。
+            if (SigAction.isStop(sig)) {
+                threadDispatcher.stopProcess(sig);
+            } else {
+                threadDispatcher.terminateProcess(sig, SigAction.requestsCoreDump(sig));
+            }
+            if (emulator.isRunning()) {
+                emulator.getBackend().emu_stop();
                 throw new ThreadContextSwitchException().setReturnValue(0);
-            } else if (sigPendingSet != null) {
-                sigPendingSet.addSigNumber(sig);
+            }
+            return 0;
+        }
+        if (blocked || action != null && action.hasHandler()) {
+            SigSet sigPendingSet = signalOps.getSigPendingSet();
+            if (sigPendingSet == null) {
+                sigPendingSet = new UnixSigSet(0);
+                signalOps.setSigPendingSet(sigPendingSet);
+            }
+            sigPendingSet.addSigNumber(sig);
+            // 只入队一次：由统一选取按掩码核对后派发；默认动作信号在投递时处置。
+            // 入队不打断既有等待者，屏蔽期间也不忙循环。
+            task.addSignalTask(new SignalTask(sig, action, sig_info), false);
+            if (!blocked && emulator.isRunning()) {
+                emulator.getBackend().emu_stop();
+                throw new ThreadContextSwitchException().setReturnValue(0);
             }
         }
         return 0;
+    }
+
+    private void discardIgnoredPending(Emulator<?> emulator, int signal) {
+        ThreadDispatcher dispatcher = emulator.getThreadDispatcher();
+        SigSet mainPending = dispatcher.getSigPendingSet();
+        if (mainPending != null) {
+            mainPending.removeSigNumber(signal);
+        }
+        for (Task task : dispatcher.getAllTasks()) {
+            SigSet pending = task.isMainThread() ? mainPending : task.getSigPendingSet();
+            if (pending != null) {
+                pending.removeSigNumber(signal);
+            }
+            for (com.github.unidbg.signal.SignalTask queued : task.getSignalTaskList()) {
+                if (queued.getSignalNumber() == signal && !queued.isHandling()) {
+                    task.removeSignalTask(queued);
+                    queued.destroy(emulator);
+                }
+            }
+        }
     }
 
     protected int tgkill(Emulator<?> emulator) {
@@ -1450,18 +1776,39 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
         if (log.isDebugEnabled()) {
             log.debug("tgkill tgid={}, tid={}, sig={}", tgid, tid, sig);
         }
+        if (tgid <= 0 || tid <= 0) {
+            return -UnixEmulator.EINVAL;
+        }
+        Task target = findSignalTarget(emulator, tid);
+        if (tgid != emulator.getPid() || target == null || emulator.getThreadDispatcher().getProcessState().isExited()) {
+            return -UnixEmulator.ESRCH;
+        }
         if (sig == 0) {
-            return 0;
+            return 0; // 0 号信号只检查存在性，不投递。
         }
         if (sig < 0 || sig > 64) {
             return -UnixEmulator.EINVAL;
         }
         SigAction action = sigActionMap.get(sig);
-        if (threadDispatcherEnabled &&
-                emulator.getThreadDispatcher().sendSignal(tid, sig, action == null || action.getSaHandler() == 0L ? null : new SignalTask(sig, action))) {
-            throw new ThreadContextSwitchException().setReturnValue(0);
+        return processSignal(emulator, sig, target, action, null, false);
+    }
+
+    protected int tkill(Emulator<?> emulator) {
+        int tid = emulator.getContext().getIntArg(0), sig = emulator.getContext().getIntArg(1);
+        if (tid <= 0) {
+            return -UnixEmulator.EINVAL;
         }
-        return 0;
+        Task task = findSignalTarget(emulator, tid);
+        if (task == null || emulator.getThreadDispatcher().getProcessState().isExited()) {
+            return -UnixEmulator.ESRCH;
+        }
+        if (sig == 0) {
+            return 0; // 0 号信号只检查存在性，不投递。
+        }
+        if (sig < 0 || sig > 64) {
+            return -UnixEmulator.EINVAL;
+        }
+        return processSignal(emulator, sig, task, sigActionMap.get(sig), null, false);
     }
 
     protected int set_tid_address(Emulator<AndroidFileIO> emulator) {
@@ -1484,7 +1831,29 @@ public abstract class AndroidSyscallHandler extends UnixSyscallHandler<AndroidFi
         if (threadId == 0) {
             threadId = emulator.getPid();
         }
-        return (++threadId) & 0xffff; // http://androidxref.com/6.0.1_r10/xref/bionic/libc/bionic/pthread_mutex.cpp#215
+        TraceEnvironmentConfig config = TraceEnvironmentConfig.get(emulator);
+        int mainTid = config == null ? emulator.getPid() : config.getTid(emulator.getPid());
+        int id;
+        do {
+            id = (++threadId) & 0xffff;
+        } while (id == 0 || id == mainTid || id == emulator.getPid());
+        return id; // http://androidxref.com/6.0.1_r10/xref/bionic/libc/bionic/pthread_mutex.cpp#215
+    }
+
+    /** 与来宾创建的线程共用编号空间；回调只能由当前模拟器的调度线程登记，避免与主线程号、进程号及已有任务冲突。 */
+    public final int allocateCallbackThreadId(Emulator<?> emulator) {
+        if (emulator.getSyscallHandler() != this || !threadDispatcherEnabled) {
+            throw new IllegalStateException("请先在当前模拟器启用线程调度");
+        }
+        ThreadDispatcher dispatcher = emulator.getThreadDispatcher();
+        dispatcher.checkProcessExecutionAllowed();
+        for (int i = 0; i < 65536; i++) {
+            int id = incrementThreadId(emulator);
+            if (id != 0 && id != emulator.getPid() && dispatcher.findTask(id) == null) {
+                return id;
+            }
+        }
+        throw new IllegalStateException("没有可用的回调线程编号");
     }
 
     protected int nanosleep(Emulator<?> emulator) {

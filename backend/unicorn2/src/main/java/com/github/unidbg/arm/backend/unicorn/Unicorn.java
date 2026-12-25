@@ -468,8 +468,12 @@ public class Unicorn {
     }
 
     /**
-     * Windows unicorn.dll {@code uc_close} faults after 39-bit guest maps.
-     * Android ARM64 therefore abandons the engine without nativeDestroy.
+     * 关闭全部钩子，并按 destroyNative 决定是否销毁原生引擎句柄。
+     * 当前 Unicorn2Backend/UnicornBackend 的 destroy 都经 {@link #closeAll()}
+     * 走 closeAll(true) → nativeDestroy，并不会跳过销毁；destroyNative=false
+     * 仅保留给需要放弃引擎句柄的调用方（当前无调用方使用）。
+     * 历史背景：Windows 的 uc_close 曾在 39-bit 来宾映射后故障（对应随仓库
+     * 保留的 0001 补丁），早期实现曾借此跳过销毁；现分发的原生库已验证高地址销毁。
      */
     public synchronized void closeAll(boolean destroyNative) throws UnicornException {
         long handle = nativeHandle;

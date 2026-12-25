@@ -21,6 +21,9 @@ public interface Task extends SignalOps, RunnableTask {
 
     void addSignalTask(SignalTask task);
 
+    /** notifyWaiter=false：排队信号不打断当前等待（如挂起中的 futex 等待者保留原语义）。 */
+    default void addSignalTask(SignalTask task, boolean notifyWaiter) { addSignalTask(task); }
+
     List<SignalTask> getSignalTaskList();
 
     void removeSignalTask(SignalTask task);

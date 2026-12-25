@@ -1,7 +1,6 @@
 package com.github.unidbg.arm.backend;
 
 import com.github.unidbg.Emulator;
-import com.github.unidbg.Family;
 import com.github.unidbg.arm.backend.unicorn.Unicorn;
 import com.github.unidbg.debugger.BreakPoint;
 import com.github.unidbg.debugger.BreakPointCallback;
@@ -221,6 +220,9 @@ class Unicorn2Backend extends AbstractBackend implements Backend {
         if ((type & UnicornConst.UC_HOOK_MEM_FETCH_UNMAPPED) != 0) {
             hookEventMem(callback, UnicornConst.UC_HOOK_MEM_FETCH_UNMAPPED, user_data, EventMemHook.UnmappedType.Fetch);
         }
+        if ((type & UnicornConst.UC_HOOK_MEM_READ_PROT) != 0) { hookEventMem(callback, UnicornConst.UC_HOOK_MEM_READ_PROT, user_data, EventMemHook.UnmappedType.ReadProtected); }
+        if ((type & UnicornConst.UC_HOOK_MEM_WRITE_PROT) != 0) { hookEventMem(callback, UnicornConst.UC_HOOK_MEM_WRITE_PROT, user_data, EventMemHook.UnmappedType.WriteProtected); }
+        if ((type & UnicornConst.UC_HOOK_MEM_FETCH_PROT) != 0) { hookEventMem(callback, UnicornConst.UC_HOOK_MEM_FETCH_PROT, user_data, EventMemHook.UnmappedType.FetchProtected); }
     }
 
     private void hookEventMem(final EventMemHook callback, final int type, Object user_data, final EventMemHook.UnmappedType unmappedType) {
@@ -264,6 +266,11 @@ class Unicorn2Backend extends AbstractBackend implements Backend {
         try {
             unicorn.emu_start(begin, until, timeout, count);
         } catch (UnicornException e) {
+            // 非法指令在引擎退出后转为带指令地址的来宾故障；其余引擎异常保持原包装。
+            NativeFaultException fault = NativeFaultException.translateIllegal(emulator, this, is64Bit, e);
+            if (fault != null) {
+                throw fault;
+            }
             throw new BackendException(e);
         }
     }
@@ -283,9 +290,8 @@ class Unicorn2Backend extends AbstractBackend implements Backend {
             return;
         }
         try {
-            // Windows unicorn.dll uc_close / uc_mem_unmap fault after 39-bit maps.
-            boolean android64 = emulator.getFamily() == Family.Android64;
-            unicorn.closeAll(!android64);
+            // 当前随仓库分发的原生库已验证高地址销毁；遗留被放弃的引擎会污染后续引擎的 uc_close。
+            unicorn.closeAll();
         } catch (UnicornException e) {
             throw new BackendException(e);
         }

@@ -24,3 +24,12 @@
 
 hs_err_pid*.log
 nul
+
+/dd06_input.bin
+/profiles/envdump/build/
+/profiles/envdump/debug.keystore
+**/trace*.log
+**/trace*.log.env.jsonl
+**/*.bak-trace
+unidbg-android/src/test/java/com/didi/**/*.apk
+unidbg-android/src/test/java/com/didi/**/*.so
