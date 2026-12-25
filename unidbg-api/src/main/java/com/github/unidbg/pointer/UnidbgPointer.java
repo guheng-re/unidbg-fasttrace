@@ -329,7 +329,7 @@ public class UnidbgPointer extends Pointer implements PointerArg {
                 break;
             }
 
-            if (baos.size() > 0x800000) { // 8M — HuiYan send/do JSON is ~500KB
+            if (baos.size() > 0x800000) { // 8M
                 throw new IllegalStateException("buffer overflow");
             }
 

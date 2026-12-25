@@ -25,8 +25,9 @@ JNIEOF
 
 ARG UNICORN_COMMIT=unknown
 RUN git clone --depth 1 -b unicorn2 https://github.com/zhkl0228/unicorn /build/unicorn
-
+COPY patches /tmp/unicorn-patches
 WORKDIR /build/unicorn
+RUN git apply --whitespace=fix /tmp/unicorn-patches/*.patch
 RUN mkdir build && cd build && \
     cmake .. -DCMAKE_BUILD_TYPE=Release \
              -DCMAKE_TOOLCHAIN_FILE=../mingw-w64.cmake \
